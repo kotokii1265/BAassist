@@ -1,0 +1,33 @@
+# Media / Recordings
+*.mp4
+*.mkv
+*.avi
+
+# Local config & runtime captures (may contain account screenshots or local paths)
+config.json
+debug_unknown/
+logs/
+
+# Build & release artifacts
+build/
+dist/
+release/
+*.zip
+*.exe
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

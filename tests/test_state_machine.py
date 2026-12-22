@@ -1,0 +1,698 @@
+"""Offline Mock tests for TaskStateMachine, global popup interception, snapshots, and timeout handling."""
+
+from __future__ import annotations
+
+import re
+import sys
+import threading
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import pytest
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE_DIR))
+
+from src.config import AppConfig  # noqa: E402
+from src.navigator import Navigator  # noqa: E402
+from src.runner import DailyRunner  # noqa: E402
+from src.state_machine import (  # noqa: E402
+    FSMContext,
+    StepOutcome,
+    TaskFailedError,
+    TaskSkippedError,
+    TaskStateMachine,
+    TaskTimeoutError,
+    detect_global_popup,
+    intercept_global_popup,
+    step_continue,
+    step_done,
+    step_skip,
+    step_unexpected,
+)
+from src.tasks import bounty, club, free_pack, hard_sweep, mail, pvp, schedule, startup, tasks_claim  # noqa: E402
+from src.vision import SCHEDULE_CARD_H, SCHEDULE_CARD_W, SCHEDULE_GRID_XS, SCHEDULE_GRID_YS, TEMPLATES_DIR, detect_current_screen, load_image  # noqa: E402
+
+YELLOW_BGR = (40, 220, 250)
+BLUE_BGR = (235, 180, 60)
+GRAY_BGR = (160, 160, 160)
+
+
+def _blank_screen(seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return rng.integers(30, 50, size=(1080, 1920, 3), dtype=np.uint8)
+
+
+def _paste_template(img: np.ndarray, tmpl_name: str, x: int, y: int) -> np.ndarray:
+    tmpl = load_image(TEMPLATES_DIR / f"{tmpl_name}.png", cv2.IMREAD_COLOR)
+    h, w = tmpl.shape[:2]
+    img[y : y + h, x : x + w] = tmpl
+    return img
+
+
+def _fill_rect(img: np.ndarray, roi: Tuple[int, int, int, int], bgr: Tuple[int, int, int]) -> np.ndarray:
+    x, y, w, h = roi
+    img[y : y + h, x : x + w] = bgr
+    return img
+
+
+def make_mock_screen(kind: str, **opts) -> np.ndarray:
+    img = _blank_screen(seed=abs(hash(kind)) % 1000)
+    if kind == "lobby":
+        _paste_template(img, "lobby_campaign", 1735, 892)
+        _paste_template(img, "lobby_nav_cafe", 85, 955)
+    elif kind == "social":
+        _paste_template(img, "social_club_card", 295, 470)
+    elif kind == "club":
+        _paste_template(img, "header_club", 125, 22)
+        _paste_template(img, "btn_settings", 1716, 16)
+        _paste_template(img, "btn_back", 44, 16)
+    elif kind == "mail":
+        _paste_template(img, "header_mail", 125, 22)
+        _paste_template(img, "btn_settings", 1716, 16)
+        _fill_rect(img, (1540, 945, 320, 85), YELLOW_BGR if opts.get("claimable", True) else GRAY_BGR)
+    elif kind == "tasks":
+        _paste_template(img, "header_tasks", 125, 22)
+        _paste_template(img, "btn_settings", 1716, 16)
+        _fill_rect(img, (1570, 945, 310, 85), YELLOW_BGR if opts.get("right_yellow", False) else GRAY_BGR)
+        _fill_rect(img, (1375, 945, 155, 85), YELLOW_BGR if opts.get("prog_yellow", False) else GRAY_BGR)
+    elif kind == "campaign":
+        _paste_template(img, "header_campaign", 125, 22)
+        _paste_template(img, "btn_settings", 1716, 16)
+        _paste_template(img, "btn_campaign_bounty", 1000, 568)
+        _paste_template(img, "btn_campaign_pvp", 1210, 845)
+    elif kind == "bounty":
+        _paste_template(img, "header_bounty", 125, 22)
+        _paste_template(img, "btn_settings", 1716, 16)
+        if opts.get("stage_list"):
+            _paste_template(img, "header_stage_list", 1320, 148)
+        if opts.get("stage_info"):
+            _paste_template(img, "modal_stage_info", 845, 175)
+            _paste_template(img, "modal_close_x", 1668, 188)
+            _fill_rect(img, (1150, 560, 510, 110), BLUE_BGR if opts.get("can_sweep", True) else GRAY_BGR)
+    elif kind == "pvp":
+        _paste_template(img, "header_pvp", 125, 22)
+        _paste_template(img, "btn_settings", 1716, 16)
+        _fill_rect(img, (430, 540, 195, 95), YELLOW_BGR if opts.get("time_reward", False) else GRAY_BGR)
+        _fill_rect(img, (430, 655, 195, 95), YELLOW_BGR if opts.get("daily_reward", False) else GRAY_BGR)
+    elif kind == "pvp_opp":
+        _paste_template(img, "modal_pvp_opp", 845, 115)
+        _paste_template(img, "modal_close_x", 1668, 188)
+    elif kind == "pvp_formation":
+        _paste_template(img, "pvp_skip_checked" if opts.get("skip_checked") else "pvp_skip_unchecked", 1655, 882)
+        _paste_template(img, "btn_back", 44, 16)
+    elif kind == "pvp_result":
+        _paste_template(img, "pvp_result_confirm", 820, 770)
+    elif kind == "free_pack_modal":
+        _paste_template(img, "modal_pyroxene", 810, 130)
+        _paste_template(img, "modal_close_x", 1500, 160)
+        if opts.get("has_free"):
+            _paste_template(img, "free_pack_tag", 480, 355)
+            _fill_rect(img, (440, 700, 270, 90), BLUE_BGR)
+    elif kind == "popup_reward":
+        _paste_template(img, "banner_reward", 730, 195)
+    elif kind == "popup_bond_up":
+        _paste_template(img, "banner_bond_up", 715, 885)
+    elif kind == "popup_skip":
+        _paste_template(img, "btn_skip", opts.get("x", 895), opts.get("y", 742))
+    elif kind == "popup_sweep_done":
+        _paste_template(img, "modal_sweep_done", 810, 120)
+        _paste_template(img, "btn_confirm", 885, 775)
+    elif kind == "popup_notice":
+        _paste_template(img, "modal_notice", 880, 215)
+        _paste_template(img, "btn_confirm", opts.get("cx", 1075), 740)
+    elif kind == "popup_unknown_confirm":
+        _paste_template(img, "btn_confirm", 885, 680)
+    elif kind == "popup_unknown_close_x":
+        _paste_template(img, "modal_close_x", 1580, 180)
+    elif kind == "unknown":
+        pass
+    return img
+
+
+class ScriptedMockAdb:
+    """Offline mock ADB client driven by screen provider & tap handler."""
+
+    def __init__(
+        self,
+        screen_fn: Callable[[], np.ndarray],
+        on_tap: Optional[Callable[[int, int], None]] = None,
+        app_running: bool = True,
+    ) -> None:
+        self._screen_fn = screen_fn
+        self._on_tap = on_tap
+        self._app_running = app_running
+        self.taps: List[Tuple[int, int]] = []
+        self.swipes: List[Tuple[int, int, int, int]] = []
+        self.started_packages: List[str] = []
+
+    def connect(self, auto_discover: bool = True):
+        return True, "MockADB connected"
+
+    def screencap(self) -> np.ndarray:
+        return self._screen_fn().copy()
+
+    def tap(self, x: int, y: int, jitter: int = 2) -> None:
+        self.taps.append((x, y))
+        if self._on_tap is not None:
+            self._on_tap(x, y)
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 320) -> None:
+        self.swipes.append((x1, y1, x2, y2))
+
+    def start_app(self, package_name: str) -> None:
+        self.started_packages.append(package_name)
+        self._app_running = True
+
+    def is_app_running(self, package_name: str) -> bool:
+        return self._app_running
+
+
+def _fast_config() -> AppConfig:
+    cfg = AppConfig()
+    cfg.adb.action_delay = 0.0
+    cfg.adb.wait_timeout = 1.5
+    return cfg
+
+
+def test_global_popup_interceptor_priority_and_passthrough(tmp_path: Path) -> None:
+    # 1. Reward, bond_up, skip, unknown confirm, unknown close X
+    cases = [
+        ("popup_reward", "reward", (960, 930)),
+        ("popup_bond_up", "bond_up", (960, 540)),
+        ("popup_skip", "skip", (960, 771)),
+        ("popup_unknown_confirm", "confirm", (960, 712)),
+        ("popup_unknown_close_x", "close_x", (1603, 203)),
+    ]
+    for kind, expected_kind, expected_xy in cases:
+        img = make_mock_screen(kind)
+        action = detect_global_popup(img)
+        assert action is not None, f"{kind} should be intercepted"
+        assert action.kind == expected_kind
+        assert abs(action.tap_x - expected_xy[0]) <= 5
+        assert abs(action.tap_y - expected_xy[1]) <= 5
+
+    # 2. Passthrough protection: stage_info modal on bounty must NOT trigger close_x
+    bounty_modal = make_mock_screen("bounty", stage_list=True, stage_info=True)
+    assert detect_current_screen(bounty_modal) == "bounty"
+    assert detect_global_popup(bounty_modal, cur_screen="bounty", passthrough={"stage_info"}) is None
+
+    # 3. PvP formation must NOT mis-trigger skip
+    pvp_form = make_mock_screen("pvp_formation", skip_checked=False)
+    assert detect_current_screen(pvp_form) == "pvp_formation"
+    assert detect_global_popup(pvp_form, cur_screen="pvp_formation") is None
+
+
+def test_unknown_snapshot_after_3_misses_and_skip(tmp_path: Path) -> None:
+    logs: List[Tuple[str, str]] = []
+    frames = [
+        make_mock_screen("unknown"),
+        make_mock_screen("unknown"),
+        make_mock_screen("unknown"),
+        make_mock_screen("lobby"),
+    ]
+    idx = {"i": 0}
+
+    def next_frame() -> np.ndarray:
+        i = min(idx["i"], len(frames) - 1)
+        idx["i"] += 1
+        return frames[i]
+
+    adb = ScriptedMockAdb(next_frame)
+    nav = Navigator(
+        adb=adb,  # type: ignore[arg-type]
+        config=_fast_config(),
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: logs.append((lvl, msg)),
+        debug_unknown_dir=tmp_path,
+    )
+
+    def step(ctx: FSMContext, screen: np.ndarray, cur: str) -> StepOutcome:
+        if cur == "lobby":
+            return step_done("恢复成功")
+        ctx.phase = "waiting_lobby"
+        return step_unexpected("未找到预期大厅")
+
+    res = TaskStateMachine(
+        task_id="demo_task",
+        nav=nav,
+        step_fn=step,
+        timeout=10.0,
+        max_steps=10,
+        unknown_snapshot_threshold=3,
+        max_unknown_before_fail=5,
+        unknown_retry_delay=0.0,
+    ).run()
+    assert res == "恢复成功"
+
+    snaps = list(tmp_path.glob("*.png"))
+    assert len(snaps) == 1
+    assert re.match(r"^\d{8}_\d{6}_\d{3}_demo_task\.png$", snaps[0].name)
+    loaded = cv2.imdecode(np.fromfile(str(snaps[0]), dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert loaded is not None and loaded.shape == (1080, 1920, 3)
+    assert any("未知画面快照" in msg and "demo_task" in msg for _, msg in logs)
+
+    # Abnormal SKIP must also save snapshot and raise TaskSkippedError
+    skip_dir = tmp_path / "skip"
+    adb_skip = ScriptedMockAdb(lambda: make_mock_screen("lobby"))
+    nav_skip = Navigator(
+        adb=adb_skip,  # type: ignore[arg-type]
+        config=_fast_config(),
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: logs.append((lvl, msg)),
+        debug_unknown_dir=skip_dir,
+    )
+    with pytest.raises(TaskSkippedError):
+        TaskStateMachine(
+            task_id="skip_case",
+            nav=nav_skip,
+            step_fn=lambda ctx, scr, cur: step_skip("模拟异常跳过"),
+            timeout=5.0,
+        ).run()
+    assert len(list(skip_dir.glob("*_skip_case.png"))) == 1
+
+
+def test_timeout_triggers_snapshot_and_fails_without_false_complete(tmp_path: Path) -> None:
+    adb = ScriptedMockAdb(lambda: make_mock_screen("unknown"))
+    nav = Navigator(
+        adb=adb,  # type: ignore[arg-type]
+        config=_fast_config(),
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+
+    with pytest.raises(TaskTimeoutError):
+        TaskStateMachine(
+            task_id="timeout_case",
+            nav=nav,
+            step_fn=lambda ctx, scr, cur: step_unexpected("一直卡死"),
+            timeout=0.15,
+            max_steps=100,
+            unknown_snapshot_threshold=3,
+            max_unknown_before_fail=None,
+            unknown_retry_delay=0.02,
+        ).run()
+
+    snaps = list(tmp_path.glob("*_timeout_case.png"))
+    assert len(snaps) == 1
+
+
+def test_mail_and_club_survive_popup_interruptions(tmp_path: Path) -> None:
+    # Mail flow interrupted mid-way by unknown close_x, skip, and reward banner
+    state = {"scr": "lobby", "claimable": True, "injected": []}
+
+    def get_screen() -> np.ndarray:
+        if state["injected"]:
+            return make_mock_screen(state["injected"][0])
+        if state["scr"] == "mail":
+            return make_mock_screen("mail", claimable=state["claimable"])
+        return make_mock_screen(state["scr"])
+
+    def on_tap(x: int, y: int) -> None:
+        if state["injected"]:
+            state["injected"].pop(0)
+            return
+        if state["scr"] == "lobby" and x > 1600 and y < 120:
+            state["scr"] = "mail"
+            # Inject an unexpected announcement popup (close X) upon entering Mail!
+            state["injected"].append("popup_unknown_close_x")
+        elif state["scr"] == "mail" and x > 1500 and y > 900:
+            state["claimable"] = False
+            # Inject reward banner + skip overlay after claiming
+            state["injected"].extend(["popup_skip", "popup_reward"])
+        elif state["scr"] == "mail" and y < 100:
+            state["scr"] = "lobby"
+
+    adb = ScriptedMockAdb(get_screen, on_tap=on_tap)
+    nav = Navigator(
+        adb=adb,  # type: ignore[arg-type]
+        config=_fast_config(),
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    mail.run_mail(nav)
+    assert state["scr"] == "lobby"
+    assert not state["claimable"]
+    assert list(tmp_path.glob("*.png")) == []
+
+    # Club flow interrupted by sign-in confirm popup
+    cstate = {"scr": "lobby", "popup": False}
+
+    def c_screen() -> np.ndarray:
+        if cstate["popup"]:
+            return make_mock_screen("popup_unknown_confirm")
+        return make_mock_screen(cstate["scr"])
+
+    def c_tap(x: int, y: int) -> None:
+        if cstate["popup"]:
+            cstate["popup"] = False
+            cstate["scr"] = "club"
+            return
+        if cstate["scr"] == "lobby":
+            cstate["scr"] = "social"
+        elif cstate["scr"] == "social":
+            cstate["popup"] = True
+        elif cstate["scr"] == "club" and y < 100:
+            cstate["scr"] = "lobby"
+
+    adb_c = ScriptedMockAdb(c_screen, on_tap=c_tap)
+    nav_c = Navigator(
+        adb=adb_c,  # type: ignore[arg-type]
+        config=_fast_config(),
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    club.run_club(nav_c)
+    assert cstate["scr"] == "lobby"
+
+
+def test_bounty_pvp_and_daily_runner_isolation(tmp_path: Path) -> None:
+    # Bounty state simulation with sweep animation SKIP + sweep_done + notice popup
+    bstate = {"scr": "lobby", "stage_list": False, "stage_info": False, "popup": None, "swept": False}
+
+    def b_screen() -> np.ndarray:
+        if bstate["popup"]:
+            return make_mock_screen(bstate["popup"])
+        return make_mock_screen(
+            bstate["scr"],
+            stage_list=bstate["stage_list"],
+            stage_info=bstate["stage_info"],
+            can_sweep=not bstate["swept"],
+        )
+
+    def b_tap(x: int, y: int) -> None:
+        if bstate["popup"] == "popup_notice":
+            bstate["popup"] = "popup_skip"
+            return
+        if bstate["popup"] == "popup_skip":
+            bstate["popup"] = "popup_sweep_done"
+            return
+        if bstate["popup"] == "popup_sweep_done":
+            bstate["popup"] = None
+            bstate["swept"] = True
+            bstate["stage_info"] = False
+            return
+        if bstate["scr"] == "lobby":
+            bstate["scr"] = "campaign"
+        elif bstate["scr"] == "campaign":
+            bstate["scr"] = "bounty"
+        elif bstate["scr"] == "bounty" and y < 100 and not bstate["stage_info"]:
+            bstate["scr"] = "lobby"
+        elif bstate["scr"] == "bounty" and not bstate["stage_list"]:
+            bstate["stage_list"] = True
+        elif bstate["scr"] == "bounty" and bstate["stage_list"] and not bstate["stage_info"]:
+            bstate["stage_info"] = True
+        elif bstate["scr"] == "bounty" and bstate["stage_info"]:
+            if 1150 <= x <= 1660 and 560 <= y <= 670:
+                bstate["popup"] = "popup_notice"
+            elif x > 1640 and y < 260:
+                bstate["stage_info"] = False
+
+    nav_b = Navigator(
+        adb=ScriptedMockAdb(b_screen, on_tap=b_tap),  # type: ignore[arg-type]
+        config=_fast_config(),
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    bounty.run_bounty(nav_b)
+    assert bstate["swept"] is True
+    assert bstate["scr"] == "lobby"
+
+    # DailyRunner error isolation: task 1 (club) gets stuck on unknown -> fails + snapshot;
+    # task 2 (mail) recovers from lobby and succeeds!
+    rstate = {"phase": "club_stuck", "mail_claimable": True}
+
+    def r_screen() -> np.ndarray:
+        if rstate["phase"] == "club_stuck":
+            return make_mock_screen("unknown")
+        if rstate["phase"] == "lobby":
+            return make_mock_screen("lobby")
+        return make_mock_screen("mail", claimable=rstate["mail_claimable"])
+
+    def r_tap(x: int, y: int) -> None:
+        if rstate["phase"] == "club_stuck" and (x, y) == (960, 930):
+            # ensure_lobby fallback restores lobby after club fails!
+            rstate["phase"] = "lobby"
+        elif rstate["phase"] == "lobby" and x > 1600 and y < 120:
+            rstate["phase"] = "mail"
+        elif rstate["phase"] == "mail" and x > 1500 and y > 900:
+            rstate["mail_claimable"] = False
+        elif rstate["phase"] == "mail" and y < 100:
+            rstate["phase"] = "lobby"
+
+    cfg = _fast_config()
+    cfg.enabled_tasks = {k: False for k in cfg.enabled_tasks}
+    cfg.enabled_tasks["club"] = True
+    cfg.enabled_tasks["mail"] = True
+
+    statuses: List[Tuple[str, str]] = []
+    snap_dir = tmp_path / "runner_snaps"
+    ok = DailyRunner(
+        config=cfg,
+        on_task_status=lambda tid, st: statuses.append((tid, st)),
+        adb=ScriptedMockAdb(r_screen, on_tap=r_tap),  # type: ignore[arg-type]
+        debug_unknown_dir=snap_dir,
+    ).run()
+
+    assert ok is False
+    assert ("club", "失败") in statuses
+    assert ("club", "已完成") not in statuses
+    assert ("mail", "已完成") in statuses
+    assert len(list(snap_dir.glob("*_club.png"))) >= 1
+
+
+def test_hard_sweep_clicks_right_checkboxes_and_sweeps(tmp_path: Path) -> None:
+    rng = np.random.default_rng(123)
+    lobby_img = make_mock_screen("lobby")
+    mission_img = _blank_screen(seed=10)
+    _paste_template(mission_img, "header_mission", 125, 22)
+    _paste_template(mission_img, "btn_settings", 1716, 16)
+    _paste_template(mission_img, "btn_quick_sweep_entry", 695, 850)
+
+    def make_hs_modal(checked: bool, has_stamina: bool = True) -> np.ndarray:
+        img = _blank_screen(seed=20)
+        _paste_template(img, "modal_quick_sweep", 815, 115)
+        _paste_template(img, "modal_close_x", 1668, 188)
+        # Row 1 left stage info (non-uniform texture so std >= 20)
+        img[420:500, 90:450] = rng.integers(60, 210, size=(80, 360, 3), dtype=np.uint8)
+        # Row 1 right checkbox at (1750:1805, 438:482)
+        if checked:
+            _fill_rect(img, (1750, 438, 55, 44), BLUE_BGR)
+        else:
+            _fill_rect(img, (1750, 438, 55, 44), (240, 240, 240))
+            cv2.rectangle(img, (1755, 443), (1800, 477), (70, 70, 70), 3)
+        # Rows 2 & 3 locked dark gray
+        _fill_rect(img, (1750, 561, 55, 44), (74, 74, 74))
+        _fill_rect(img, (1750, 684, 55, 44), (74, 74, 74))
+        # Quick sweep button yellow only if checked and has stamina
+        _fill_rect(img, (1490, 855, 360, 90), YELLOW_BGR if (checked and has_stamina) else GRAY_BGR)
+        return img
+
+    st = {"scr": "mission", "checked": False, "swept": False, "taps": []}
+
+    def hs_screen() -> np.ndarray:
+        if st["scr"] == "mission":
+            return mission_img
+        if st["scr"] == "hard_sweep_modal":
+            return make_hs_modal(checked=st["checked"], has_stamina=not st["swept"])
+        if st["scr"] == "notice":
+            return make_mock_screen("popup_notice", cx=1075)
+        if st["scr"] == "sweep_done":
+            return make_mock_screen("popup_sweep_done")
+        return lobby_img
+
+    def hs_tap(x: int, y: int) -> None:
+        st["taps"].append((st["scr"], x, y))
+        if st["scr"] == "mission" and 660 <= x <= 950 and 820 <= y <= 940:
+            st["scr"] = "hard_sweep_modal"
+        elif st["scr"] == "hard_sweep_modal":
+            # Must NEVER click (103, 355) anymore!
+            assert not (80 <= x <= 130 and 330 <= y <= 380)
+            if 1750 <= x <= 1805 and 435 <= y <= 485:
+                st["checked"] = True
+            elif 1490 <= x <= 1850 and 855 <= y <= 945 and st["checked"]:
+                st["scr"] = "notice"
+            elif x > 1650 and y < 250:
+                st["scr"] = "lobby"
+        elif st["scr"] == "notice":
+            st["scr"] = "sweep_done"
+        elif st["scr"] == "sweep_done":
+            st["swept"] = True
+            st["scr"] = "hard_sweep_modal"
+
+    cfg = _fast_config()
+    cfg.hard_sweep.preset_tabs = [2]
+    cfg.hard_sweep.use_max = True
+    nav = Navigator(
+        adb=ScriptedMockAdb(hs_screen, on_tap=hs_tap),  # type: ignore[arg-type]
+        config=cfg,
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    hard_sweep.run_hard_sweep(nav)
+    assert st["swept"] is True
+    assert st["scr"] == "lobby"
+    assert any(scr == "hard_sweep_modal" and 1750 <= x <= 1805 and 435 <= y <= 485 for scr, x, y in st["taps"])
+
+
+def test_schedule_skips_unclickable_card_without_looping(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    lobby_img = make_mock_screen("lobby")
+    sched_map_img = _blank_screen(seed=31)
+    _paste_template(sched_map_img, "header_schedule_map", 125, 22)
+    _paste_template(sched_map_img, "btn_settings", 1716, 16)
+
+    # Construct schedule_all with 7 real cards + 1 unclickable pseudo-card at (2, 0)
+    sched_all_img = _blank_screen(seed=32)
+    _paste_template(sched_all_img, "header_schedule_map", 125, 22)
+    _paste_template(sched_all_img, "modal_all_schedules", 860, 145)
+    _paste_template(sched_all_img, "modal_close_x", 1668, 188)
+    for r, gy in enumerate(SCHEDULE_GRID_YS):
+        for c, gx in enumerate(SCHEDULE_GRID_XS):
+            if (r, c) in ((2, 0), (0, 0)):
+                card = sched_all_img[gy : gy + SCHEDULE_CARD_H, gx : gx + SCHEDULE_CARD_W]
+                card[:] = 180
+                card[15:95, 15:95] = rng.integers(80, 220, size=(80, 80, 3), dtype=np.uint8)
+
+    sched_info_empty = _blank_screen(seed=33)
+    _paste_template(sched_info_empty, "modal_schedule_info", 860, 146)
+    _paste_template(sched_info_empty, "modal_close_x", 1420, 145)
+    _fill_rect(sched_info_empty, (720, 770, 480, 120), GRAY_BGR)
+
+    st = {"scr": "schedule_map", "taps": 0}
+
+    def sc_screen() -> np.ndarray:
+        return {
+            "schedule_map": sched_map_img,
+            "schedule_all": sched_all_img,
+            "schedule_info": sched_info_empty,
+            "lobby": lobby_img,
+        }[st["scr"]].copy()
+
+    def sc_tap(x: int, y: int) -> None:
+        st["taps"] += 1
+        if st["scr"] == "schedule_map":
+            if y < 100:
+                st["scr"] = "lobby"
+            elif x > 1600 and y > 900:
+                st["scr"] = "schedule_all"
+        elif st["scr"] == "schedule_all":
+            # Card (0,0) opens schedule_info (0 tickets -> ends), card (2,0) is unclickable!
+            c0x, c0y = SCHEDULE_GRID_XS[0], SCHEDULE_GRID_YS[0]
+            if c0x <= x <= c0x + SCHEDULE_CARD_W and c0y <= y <= c0y + SCHEDULE_CARD_H:
+                st["scr"] = "schedule_info"
+            elif x > 1600 and y < 260:
+                st["scr"] = "schedule_map"
+        elif st["scr"] == "schedule_info":
+            st["scr"] = "schedule_all"
+
+    cfg = _fast_config()
+    cfg.schedule.priority_top_regions = 1
+    cfg.schedule.fallback_other_regions = False
+    nav = Navigator(
+        adb=ScriptedMockAdb(sc_screen, on_tap=sc_tap),  # type: ignore[arg-type]
+        config=cfg,
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    schedule.run_schedule(nav, timeout=15.0, max_steps=30)
+    assert st["scr"] == "lobby"
+    assert st["taps"] < 15
+
+
+def test_pvp_stops_immediately_on_zero_tickets_and_cancels_purchase(tmp_path: Path) -> None:
+    import time as _time
+    from PIL import Image, ImageDraw, ImageFont
+
+    video_path = BASE_DIR / "2026-12-09 03-25-06.mp4"
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
+    cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(194.2 * fps)))
+    ok, pvp_zero_img = cap.read()
+    cap.release()
+    assert ok and pvp_zero_img is not None
+
+    lobby_img = make_mock_screen("lobby")
+    pvp_cur = pvp_zero_img.copy()
+    st = {"scr": "pvp", "taps": []}
+
+    def z_screen() -> np.ndarray:
+        return pvp_cur.copy() if st["scr"] == "pvp" else lobby_img.copy()
+
+    def z_tap(x: int, y: int) -> None:
+        st["taps"].append((st["scr"], x, y))
+        if st["scr"] == "pvp":
+            if y < 100:
+                st["scr"] = "lobby"
+            elif 430 <= x <= 625 and 540 <= y <= 635:
+                _fill_rect(pvp_cur, (430, 540, 195, 95), GRAY_BGR)
+
+    cfg = _fast_config()
+    cfg.pvp.battles = 5
+    cfg.pvp.claim_rewards = True
+    nav = Navigator(
+        adb=ScriptedMockAdb(z_screen, on_tap=z_tap),  # type: ignore[arg-type]
+        config=cfg,
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    t0 = _time.monotonic()
+    pvp.run_pvp(nav, timeout=20.0, cooldown_wait=10.0)
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 7.0
+    assert st["scr"] == "lobby"
+    # Must NOT tap any opponent slot (x around 1250)
+    assert not any(1150 <= x <= 1350 and 300 <= y <= 820 for _, x, y in st["taps"])
+
+    # Purchase Pyroxene notice -> must click 取消 and finish without sleeping cooldown
+    font_path = Path(r"C:\Windows\Fonts\msyh.ttc")
+    pil_img = Image.new("RGB", (1920, 1080), (42, 48, 60))
+    draw = ImageDraw.Draw(pil_img)
+    draw.rounded_rectangle((460, 220, 1460, 860), radius=18, fill=(240, 243, 247))
+    f_t = ImageFont.truetype(str(font_path), 40)
+    f_b = ImageFont.truetype(str(font_path), 34)
+    draw.text((960, 265), "通知", fill=(35, 52, 74), font=f_t, anchor="mm")
+    draw.text((960, 480), "挑战券不足，是否消耗青辉石购买？", fill=(45, 60, 80), font=f_b, anchor="mm")
+    draw.rounded_rectangle((630, 720, 870, 798), radius=10, fill=(210, 218, 228))
+    draw.text((750, 759), "取消", fill=(32, 45, 62), font=f_b, anchor="mm")
+    draw.rounded_rectangle((1050, 720, 1290, 798), radius=10, fill=(118, 212, 245))
+    draw.text((1170, 759), "确认", fill=(32, 45, 62), font=f_b, anchor="mm")
+    notice_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    _paste_template(notice_img, "modal_notice", 880, 215)
+
+    pstate = {"scr": "notice", "taps": []}
+
+    def n_screen() -> np.ndarray:
+        return {"notice": notice_img, "pvp": pvp_zero_img, "lobby": lobby_img}[pstate["scr"]].copy()
+
+    def n_tap(x: int, y: int) -> None:
+        pstate["taps"].append((pstate["scr"], x, y))
+        if pstate["scr"] == "notice":
+            pstate["scr"] = "pvp"
+        elif pstate["scr"] == "pvp" and y < 100:
+            pstate["scr"] = "lobby"
+
+    cfg2 = _fast_config()
+    cfg2.pvp.battles = 5
+    cfg2.pvp.claim_rewards = False
+    nav2 = Navigator(
+        adb=ScriptedMockAdb(n_screen, on_tap=n_tap),  # type: ignore[arg-type]
+        config=cfg2,
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    t1 = _time.monotonic()
+    pvp.run_pvp(nav2, timeout=20.0, cooldown_wait=10.0)
+    assert (_time.monotonic() - t1) < 7.0
+    assert pstate["scr"] == "lobby"
+    assert any(scr == "notice" and 630 <= x <= 870 and 720 <= y <= 798 for scr, x, y in pstate["taps"])

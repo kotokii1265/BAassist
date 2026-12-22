@@ -1,0 +1,72 @@
+{
+  "adb": {
+    "adb_path": "",
+    "device_serial": "127.0.0.1:16384",
+    "package_name": "com.RoamingStar.BlueArchive",
+    "action_delay": 0.6,
+    "wait_timeout": 15.0
+  },
+  "enabled_tasks": {
+    "startup": true,
+    "club": true,
+    "pvp": true,
+    "bounty": true,
+    "scrimmage": true,
+    "commission": true,
+    "hard_sweep": true,
+    "crafting": true,
+    "schedule": true,
+    "cafe": true,
+    "free_pack": true,
+    "mail": true,
+    "tasks_claim": true
+  },
+  "pvp": {
+    "battles": 5,
+    "opponent_slot": 1,
+    "skip_battle": true,
+    "claim_rewards": true
+  },
+  "bounty": {
+    "location": "讲堂",
+    "stage": 10,
+    "use_max": true,
+    "count": 6
+  },
+  "scrimmage": {
+    "academy": "千禧年",
+    "stage": 4,
+    "use_max": true,
+    "count": 6
+  },
+  "commission": {
+    "req_type": "据点防御",
+    "stage": 14,
+    "use_max": false,
+    "count": 1
+  },
+  "hard_sweep": {
+    "preset_tabs": [
+      2
+    ],
+    "use_max": true
+  },
+  "crafting": {
+    "preset_tab": 1,
+    "use_max": true,
+    "count": 3
+  },
+  "schedule": {
+    "priority_top_regions": 2,
+    "fallback_other_regions": true,
+    "prefer_most_hearts": true
+  },
+  "cafe": {
+    "visit_cafe2": true,
+    "claim_earnings": true,
+    "use_invite": true,
+    "cafe1_invite_slot": 1,
+    "cafe2_invite_slot": 1,
+    "max_pat_passes": 4
+  }
+}

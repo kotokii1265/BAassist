@@ -1,0 +1,630 @@
+"""Computer-vision utilities: template matching, button state, Cafe symbols, Schedule grid."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+try:
+    cv2.setNumThreads(2)
+except Exception:
+    pass
+
+from .ocr import find_text, has_any_text, ocr_recognize
+from .paths import get_app_dir, get_resource_dir
+
+BASE_DIR = get_app_dir()
+TEMPLATES_DIR = get_resource_dir() / "assets" / "templates"
+
+ROI = Tuple[int, int, int, int]  # (x, y, w, h)
+
+# Canonical 3x3 card coordinates on "全部日程" modal in 1920x1080
+SCHEDULE_GRID_XS = [194, 710, 1226]
+SCHEDULE_GRID_YS = [278, 505, 732]
+SCHEDULE_CARD_W = 505
+SCHEDULE_CARD_H = 212
+SCHEDULE_PORTRAIT_XS = [28, 143, 258, 373]
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    found: bool
+    score: float
+    x: int = 0
+    y: int = 0
+    w: int = 0
+    h: int = 0
+
+    @property
+    def cx(self) -> int:
+        return self.x + self.w // 2
+
+    @property
+    def cy(self) -> int:
+        return self.y + self.h // 2
+
+
+@dataclass(frozen=True)
+class CafeSymbol:
+    x: int
+    y: int
+    w: int
+    h: int
+    score: float
+    tap_x: int
+    tap_y: int
+
+
+@dataclass(frozen=True)
+class ScheduleCardInfo:
+    row: int
+    col: int
+    x: int
+    y: int
+    w: int
+    h: int
+    exists: bool
+    done: bool
+    locked: bool
+    hearts: int
+
+    @property
+    def cx(self) -> int:
+        return self.x + self.w // 2
+
+    @property
+    def cy(self) -> int:
+        return self.y + self.h // 2
+
+    @property
+    def available(self) -> bool:
+        return self.exists and not self.done and not self.locked
+
+
+def load_image(path: Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray:
+    """Unicode-safe image reader."""
+    if not path.exists():
+        raise FileNotFoundError(f"Image not found: {path}")
+    buf = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(buf, flags)
+    if img is None:
+        raise RuntimeError(f"Failed to decode image: {path}")
+    return img
+
+
+def save_image(path: Path, img: np.ndarray) -> None:
+    """Unicode-safe PNG image writer."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError(f"Failed to encode image: {path}")
+    buf.tofile(str(path))
+
+
+@lru_cache(maxsize=64)
+def get_template(name: str, grayscale: bool = False) -> np.ndarray:
+    path = TEMPLATES_DIR / f"{name}.png"
+    flag = cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
+    return load_image(path, flag)
+
+
+@lru_cache(maxsize=4)
+def _get_schedule_heart_template() -> Tuple[np.ndarray, np.ndarray]:
+    patch = get_template("schedule_heart_patch", grayscale=False)
+    tmpl = patch[:, :, 2].astype(np.float32) - patch[:, :, 1].astype(np.float32)
+    weight = np.ones_like(tmpl, dtype=np.float32)
+    weight[8:28, 8:36] = 0.0
+    return tmpl, weight
+
+
+def match_template(
+    screen: np.ndarray,
+    template_name: str,
+    roi: Optional[ROI] = None,
+    threshold: float = 0.80,
+) -> MatchResult:
+    """Match a named 1080p template on the full screen or within an ROI."""
+    tmpl = get_template(template_name, grayscale=False)
+    th, tw = tmpl.shape[:2]
+
+    ox, oy = 0, 0
+    region = screen
+    if roi is not None:
+        rx, ry, rw, rh = roi
+        rx = max(0, rx)
+        ry = max(0, ry)
+        region = screen[ry : ry + rh, rx : rx + rw]
+        ox, oy = rx, ry
+
+    if region.shape[0] < th or region.shape[1] < tw:
+        return MatchResult(found=False, score=0.0)
+
+    res = cv2.matchTemplate(region, tmpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    score = float(max_val)
+    x = ox + int(max_loc[0])
+    y = oy + int(max_loc[1])
+    return MatchResult(
+        found=score >= threshold,
+        score=score,
+        x=x,
+        y=y,
+        w=tw,
+        h=th,
+    )
+
+
+def _color_ratio(screen: np.ndarray, roi: ROI, lower_hsv: Tuple[int, int, int], upper_hsv: Tuple[int, int, int]) -> float:
+    x, y, w, h = roi
+    crop = screen[y : y + h, x : x + w]
+    if crop.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, lower_hsv, upper_hsv)
+    return float(cv2.countNonZero(mask)) / float(crop.shape[0] * crop.shape[1])
+
+
+def is_button_yellow(screen: np.ndarray, roi: ROI, min_ratio: float = 0.18) -> bool:
+    """Check whether an active BA yellow button (e.g., 一键领取/开始制造) is enabled."""
+    return _color_ratio(screen, roi, (18, 90, 150), (35, 255, 255)) >= min_ratio
+
+
+def is_button_blue(screen: np.ndarray, roi: ROI, min_ratio: float = 0.18) -> bool:
+    """Check whether an active BA cyan/blue button (e.g., 购买/开始快速战斗) is enabled."""
+    return _color_ratio(screen, roi, (88, 70, 130), (115, 255, 255)) >= min_ratio
+
+
+def detect_cafe_head_symbols(
+    screen: np.ndarray,
+    threshold: float = 0.58,
+) -> List[CafeSymbol]:
+    """Detect yellow 3-ray head symbols above pattable students in the Cafe."""
+    base_mask = get_template("cafe_symbol_mask", grayscale=True)
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    ym = cv2.inRange(hsv, (19, 120, 140), (32, 255, 255))
+
+    # Exclude Cafe HUD elements (top bar, bottom toolbar, left visit buttons, top-right zoom)
+    ym[:145, :] = 0
+    ym[900:, :] = 0
+    ym[:500, :165] = 0
+
+    candidates: List[Tuple[int, int, int, int, float]] = []
+    for scale in (0.92, 1.00, 1.08):
+        if scale == 1.00:
+            tmpl = base_mask
+        else:
+            nh = max(12, int(round(base_mask.shape[0] * scale)))
+            nw = max(12, int(round(base_mask.shape[1] * scale)))
+            tmpl = cv2.resize(base_mask, (nw, nh), interpolation=cv2.INTER_NEAREST)
+
+        th, tw = tmpl.shape[:2]
+        if ym.shape[0] < th or ym.shape[1] < tw:
+            continue
+
+        res = cv2.matchTemplate(ym, tmpl, cv2.TM_CCOEFF_NORMED)
+        ys, xs = np.where(res >= threshold)
+        for py, px in zip(ys, xs):
+            candidates.append((int(px), int(py), tw, th, float(res[py, px])))
+
+    # Non-maximum suppression across scales
+    candidates.sort(key=lambda item: item[4], reverse=True)
+    results: List[CafeSymbol] = []
+    for sx, sy, sw, sh, score in candidates:
+        if any(abs(sx - existing.x) < 55 and abs(sy - existing.y) < 65 for existing in results):
+            continue
+        # Student head/body sits slightly below and to the right of the 3-ray symbol
+        tap_x = max(180, min(1880, sx + sw + 10))
+        tap_y = max(170, min(880, sy + int(sh * 0.72)))
+        results.append(
+            CafeSymbol(
+                x=sx,
+                y=sy,
+                w=sw,
+                h=sh,
+                score=score,
+                tap_x=tap_x,
+                tap_y=tap_y,
+            )
+        )
+    return results
+
+
+def analyze_schedule_grid(screen: np.ndarray) -> List[ScheduleCardInfo]:
+    """Analyze the 3x3 '全部日程' grid and count owned affection students per room."""
+    tmpl, weight = _get_schedule_heart_template()
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    cards: List[ScheduleCardInfo] = []
+
+    for r, y in enumerate(SCHEDULE_GRID_YS):
+        for c, x in enumerate(SCHEDULE_GRID_XS):
+            card = screen[y : y + SCHEDULE_CARD_H, x : x + SCHEDULE_CARD_W]
+            card_hsv = hsv[y : y + SCHEDULE_CARD_H, x : x + SCHEDULE_CARD_W]
+
+            exists = float(np.std(card[15:95, 15:95])) > 15.0
+            if not exists:
+                cards.append(
+                    ScheduleCardInfo(
+                        row=r,
+                        col=c,
+                        x=x,
+                        y=y,
+                        w=SCHEDULE_CARD_W,
+                        h=SCHEDULE_CARD_H,
+                        exists=False,
+                        done=False,
+                        locked=False,
+                        hearts=0,
+                    )
+                )
+                continue
+
+            # Locked room overlay is significantly darker across the header bar
+            locked = float(np.mean(card_hsv[15:85, 110:450, 2])) < 115.0
+
+            # Completed room has bright green checkmarks on portraits
+            green_mask = cv2.inRange(card_hsv[105:205, 15:490], (35, 80, 120), (85, 255, 255))
+            done = cv2.countNonZero(green_mask) > 80
+
+            rg = card[:, :, 2].astype(np.float32) - card[:, :, 1].astype(np.float32)
+            hearts = 0
+            for sx in SCHEDULE_PORTRAIT_XS:
+                if float(np.std(card_hsv[120:185, sx + 10 : sx + 95, 2])) < 8.0:
+                    continue
+                roi = rg[148:206, sx + 52 : sx + 116]
+                res = cv2.matchTemplate(roi, tmpl, cv2.TM_CCOEFF_NORMED, mask=weight)
+                _, max_val, _, _ = cv2.minMaxLoc(res)
+                mv = float(max_val)
+
+                # Bottom-left frame border helps separate owned pink borders under tap-ripple dimming
+                strip = card[192:199, sx + 16 : sx + 46].astype(np.float32)
+                rg_max = float((strip[:, :, 2] - strip[:, :, 1]).max())
+                br_mean = float((strip[:, :, 0] - strip[:, :, 2]).mean())
+                if mv >= 0.67 or (mv >= 0.60 and rg_max >= 30.0 and br_mean < 6.0):
+                    hearts += 1
+
+            cards.append(
+                ScheduleCardInfo(
+                    row=r,
+                    col=c,
+                    x=x,
+                    y=y,
+                    w=SCHEDULE_CARD_W,
+                    h=SCHEDULE_CARD_H,
+                    exists=True,
+                    done=done,
+                    locked=locked,
+                    hearts=hearts,
+                )
+            )
+    return cards
+
+
+def is_lobby(screen: np.ndarray) -> bool:
+    """Return True when the main Lobby (not dimmed by Social or an overlay modal) is active."""
+    if match_template(screen, "social_club_card", roi=(220, 420, 350, 180), threshold=0.78).found:
+        return False
+    if match_template(screen, "modal_schale_news", roi=(140, 100, 260, 110), threshold=0.78).found:
+        return False
+    if find_modal_close_x(screen, threshold=0.82).found:
+        return False
+    return (
+        match_template(screen, "lobby_campaign", roi=(1690, 860, 220, 100), threshold=0.78).found
+        or match_template(screen, "lobby_nav_cafe", roi=(50, 920, 180, 150), threshold=0.78).found
+    )
+
+
+def find_modal_close_x(screen: np.ndarray, threshold: float = 0.80) -> MatchResult:
+    """Locate the generic dark '×' close button in the top-right header of an open modal."""
+    return match_template(screen, "modal_close_x", roi=(1100, 40, 810, 340), threshold=threshold)
+
+
+def find_confirm_button(screen: np.ndarray, threshold: float = 0.82) -> MatchResult:
+    """Locate a generic cyan '确认' button inside dialog/settlement modals."""
+    return match_template(screen, "btn_confirm", roi=(380, 480, 1160, 500), threshold=threshold)
+
+
+def find_skip_button(screen: np.ndarray, threshold: float = 0.82) -> MatchResult:
+    """Locate a generic '跳过' / 'SKIP' button in sweep or story overlays."""
+    center_match = match_template(screen, "btn_skip", roi=(400, 500, 1120, 480), threshold=threshold)
+    corner_match = match_template(screen, "btn_skip", roi=(1480, 10, 430, 180), threshold=threshold)
+    if corner_match.found and (not center_match.found or corner_match.score > center_match.score):
+        return corner_match
+    return center_match
+
+
+def is_stage_info_open(screen: np.ndarray, threshold: float = 0.78) -> bool:
+    """Return True when the stage info ('任务信息') modal is open."""
+    return match_template(screen, "modal_stage_info", roi=(790, 150, 340, 110), threshold=threshold).found
+
+
+def has_subscreen_topbar(screen: np.ndarray) -> bool:
+    """Check for FPS-free top-bar navigation landmarks (settings gear or round back arrow)."""
+    return (
+        match_template(screen, "btn_settings", roi=(1690, 0, 115, 95), threshold=0.78).found
+        or match_template(screen, "btn_back", roi=(20, 0, 130, 115), threshold=0.78).found
+    )
+
+
+SCREEN_TO_TASK: Dict[str, str] = {
+    "social": "club",
+    "club": "club",
+    "pvp": "pvp",
+    "pvp_opp": "pvp",
+    "pvp_formation": "pvp",
+    "pvp_result": "pvp",
+    "bounty": "bounty",
+    "scrimmage": "scrimmage",
+    "commission": "commission",
+    "mission": "hard_sweep",
+    "hard_sweep_modal": "hard_sweep",
+    "crafting": "crafting",
+    "quick_craft_modal": "crafting",
+    "schedule": "schedule",
+    "schedule_map": "schedule",
+    "schedule_all": "schedule",
+    "schedule_info": "schedule",
+    "schedule_report": "schedule",
+    "cafe": "cafe",
+    "cafe_1": "cafe",
+    "cafe_2": "cafe",
+    "cafe_intro": "cafe",
+    "cafe_earnings": "cafe",
+    "cafe_invite": "cafe",
+    "free_pack_modal": "free_pack",
+    "mail": "mail",
+    "tasks": "tasks_claim",
+}
+
+
+def task_for_screen(screen_name: str) -> Optional[str]:
+    """Return the task ID corresponding to an in-game screen/modal, or None."""
+    return SCREEN_TO_TASK.get(screen_name)
+
+
+def is_stage_list_open(screen: np.ndarray, threshold: float = 0.80) -> bool:
+    """Return True when Bounty/Scrimmage/Commission stage list ('关卡列表') is visible."""
+    return match_template(screen, "header_stage_list", roi=(1250, 120, 300, 100), threshold=threshold).found
+
+
+HARD_SWEEP_ROW_YS = [460, 583, 706]
+
+
+def detect_hard_sweep_unchecked_rows(screen: np.ndarray) -> List[int]:
+    """Return Y coordinates of available, unchecked stage rows in '一键快速战斗' modal."""
+    unchecked_ys: List[int] = []
+    for y in HARD_SWEEP_ROW_YS:
+        left_crop = screen[y - 40 : y + 40, 90:450]
+        inner_crop = screen[y - 18 : y + 18, 1756:1798]
+        outer_crop = screen[y - 28 : y + 28, 1742:1812]
+        if left_crop.size == 0 or inner_crop.size == 0 or outer_crop.size == 0:
+            continue
+        if float(np.std(left_crop)) < 20.0:
+            continue
+        hsv = cv2.cvtColor(inner_crop, cv2.COLOR_BGR2HSV)
+        blue_px = int(cv2.countNonZero(cv2.inRange(hsv, (85, 70, 120), (120, 255, 255))))
+        inner_mean_v = float(np.mean(hsv[:, :, 2]))
+        outer_std = float(np.std(outer_crop))
+        if blue_px >= 120:
+            continue
+        if inner_mean_v < 140.0:
+            continue
+        if outer_std >= 6.0:
+            unchecked_ys.append(y)
+    return unchecked_ys
+
+
+def detect_screen_by_ocr(screen: np.ndarray) -> str:
+    """Fallback screen classifier using Chinese/English OCR when templates miss."""
+    boxes = ocr_recognize(screen, min_score=0.55)
+    if not boxes:
+        return "unknown"
+
+    # 0. Loading overlay
+    if has_any_text(boxes, ("正在加载中", "加载中", "NOWLOADING", "LOADING"), roi=(1100, 880, 820, 200)):
+        return "loading"
+
+    # 1. Battle result screen (e.g. '完成战斗' or PvP '失败/胜利 + 战斗时间 + 确认')
+    if has_any_text(boxes, ("完成战斗", "战斗胜利", "战斗失败", "战斗结果"), roi=(40, 0, 720, 190)):
+        return "battle_result"
+    if has_any_text(boxes, ("战斗时间",), roi=(500, 400, 920, 400)) and has_any_text(
+        boxes, ("确认", "确定"), roi=(600, 860, 720, 200), exact=True
+    ):
+        return "battle_result"
+
+    # 1b. Post-defeat gameplay tip banner ('提示!' at top-left of center panel)
+    if has_any_text(boxes, ("提示!", "提示！"), roi=(340, 100, 380, 160)) and has_any_text(
+        boxes, ("确认", "确定"), roi=(600, 860, 720, 200), exact=True
+    ):
+        return "battle_tip"
+
+    # 2. Top-layer sweep completion & reward/bond-up banners
+    if has_any_text(boxes, ("快速战斗完成",), roi=(420, 70, 1080, 240)):
+        return "sweep_done"
+    if has_any_text(boxes, ("获得奖励", "奖励获取")):
+        return "reward"
+    if has_any_text(boxes, ("好感等级提升", "羁绊等级提升")):
+        return "bond_up"
+
+    # 3. Modal titles in center-top header region (top-most overlays before underlying modals)
+    if has_any_text(boxes, ("沙勒新闻",), roi=(120, 90, 320, 130)):
+        return "notice"
+    modal_roi: ROI = (420, 70, 1080, 240)
+    center_notice_roi: ROI = (680, 100, 560, 210)
+    if has_any_text(
+        boxes,
+        (
+            "通知",
+            "提示",
+            "公告",
+            "快速战斗内容",
+            "购买悬赏通缉挑战券",
+            "购买学院交流会挑战券",
+            "购买战术对抗赛挑战券",
+            "购买挑战券",
+            "购买体力",
+            "购买AP",
+            "恢复体力",
+        ),
+        roi=center_notice_roi,
+    ):
+        return "notice"
+    modal_map = [
+        ("cafe_intro", ("说明",)),
+        ("free_pack_modal", ("购买青辉石",)),
+        ("pvp_opp", ("对战对手",)),
+        ("hard_sweep_modal", ("一键快速战斗",)),
+        ("quick_craft_modal", ("快速制造",)),
+        ("schedule_report", ("日程报告",)),
+        ("schedule_info", ("日程信息",)),
+        ("schedule_all", ("全部日程",)),
+        ("cafe_earnings", ("咖啡厅收益",)),
+        ("cafe_invite", ("桃信邀请",)),
+        ("stage_info", ("任务信息",)),
+    ]
+    for screen_name, kws in modal_map:
+        if has_any_text(boxes, kws, roi=modal_roi):
+            return screen_name
+
+    # 4. PvP formation screen
+    if has_any_text(boxes, ("跳过对抗赛",), roi=(1520, 820, 400, 260)) or (
+        has_any_text(boxes, ("攻击编组",), roi=(40, 0, 480, 140))
+        and has_any_text(boxes, ("出击",), roi=(1520, 820, 400, 260))
+    ):
+        return "pvp_formation"
+
+    # 5. Social overlay vs Lobby bottom bar
+    if has_any_text(boxes, ("小组",), roi=(180, 340, 520, 360)) and has_any_text(
+        boxes, ("好友",), roi=(180, 340, 520, 360)
+    ):
+        return "social"
+
+    lobby_hits = sum(
+        1
+        for kw in ("咖啡厅", "日程", "社交", "制造", "业务区")
+        if has_any_text(boxes, (kw,), roi=(0, 820, 1920, 260))
+    )
+    if lobby_hits >= 2:
+        return "lobby"
+
+    # 6. Top-left sub-screen headers
+    header_roi: ROI = (70, 0, 480, 120)
+    if has_any_text(boxes, ("业务区",), roi=header_roi):
+        return "campaign"
+    if has_any_text(boxes, ("战术对抗赛",), roi=header_roi):
+        return "pvp"
+    if has_any_text(boxes, ("悬赏通缉",), roi=header_roi):
+        return "bounty"
+    if has_any_text(boxes, ("学院交流会",), roi=header_roi):
+        return "scrimmage"
+    if has_any_text(boxes, ("特别委托", "特殊委托"), roi=header_roi):
+        return "commission"
+    if has_any_text(boxes, ("工作任务",), roi=header_roi):
+        return "tasks"
+    if find_text(boxes, ("任务",), roi=header_roi, exact=True) is not None:
+        return "mission"
+    if has_any_text(boxes, ("制造",), roi=header_roi):
+        return "crafting"
+    if has_any_text(boxes, ("日程",), roi=header_roi):
+        if has_any_text(boxes, ("全部日程",), roi=(1400, 880, 520, 200)):
+            return "schedule_map"
+        return "schedule"
+    if has_any_text(boxes, ("咖啡厅",), roi=header_roi):
+        if has_any_text(boxes, ("2号店", "前往2号店"), roi=(120, 90, 300, 140)):
+            return "cafe_1"
+        if has_any_text(boxes, ("1号店", "前往1号店"), roi=(120, 90, 300, 140)):
+            return "cafe_2"
+        return "cafe"
+    if has_any_text(boxes, ("邮箱",), roi=header_roi):
+        return "mail"
+    if has_any_text(boxes, ("小组",), roi=header_roi):
+        return "club"
+
+    return "unknown"
+
+
+def detect_current_screen(screen: np.ndarray, use_ocr: bool = True) -> str:
+    """Identify the current major game screen or active mid-task modal."""
+    # 1. Specific open modals & mid-task battle/formation screens take priority over dimmed headers.
+    # Top-most confirmation/settlement overlays MUST be checked before underlying dimmed modals.
+    modal_checks = [
+        ("reward", "banner_reward", (680, 165, 560, 160), 0.78),
+        ("bond_up", "banner_bond_up", (660, 850, 600, 150), 0.75),
+        ("notice", "modal_schale_news", (140, 100, 260, 110), 0.78),
+        ("notice", "modal_notice", (820, 180, 280, 120), 0.78),
+        ("sweep_done", "modal_sweep_done", (760, 90, 400, 120), 0.78),
+        ("cafe_intro", "modal_cafe_intro", (830, 220, 260, 110), 0.78),
+        ("free_pack_modal", "modal_pyroxene", (760, 100, 400, 110), 0.78),
+        ("pvp_opp", "modal_pvp_opp", (790, 90, 340, 110), 0.78),
+        ("pvp_result", "pvp_result_confirm", (780, 730, 360, 150), 0.78),
+        ("pvp_formation", "pvp_skip_unchecked", (1620, 860, 290, 100), 0.78),
+        ("pvp_formation", "pvp_skip_checked", (1620, 860, 290, 100), 0.78),
+        ("hard_sweep_modal", "modal_quick_sweep", (760, 90, 400, 100), 0.78),
+        ("quick_craft_modal", "modal_quick_craft", (800, 90, 320, 100), 0.78),
+        ("schedule_report", "modal_schedule_report", (800, 130, 320, 120), 0.78),
+        ("schedule_info", "modal_schedule_info", (800, 100, 320, 110), 0.78),
+        ("schedule_all", "modal_all_schedules", (800, 100, 320, 110), 0.78),
+        ("cafe_earnings", "modal_cafe_earnings", (700, 160, 520, 120), 0.78),
+        ("cafe_invite", "modal_cafe_invite", (550, 100, 300, 100), 0.78),
+    ]
+    for screen_name, tmpl_name, roi, thr in modal_checks:
+        if match_template(screen, tmpl_name, roi=roi, threshold=thr).found:
+            return screen_name
+
+    # 2. Social overlay vs Lobby
+    if match_template(screen, "social_club_card", roi=(220, 420, 350, 180), threshold=0.78).found:
+        return "social"
+    if is_lobby(screen):
+        return "lobby"
+
+    # 3. Sub-screen headers
+    checks = [
+        ("club", "header_club", (90, 0, 260, 100)),
+        ("campaign", "header_campaign", (90, 0, 260, 100)),
+        ("pvp", "header_pvp", (90, 0, 320, 100)),
+        ("bounty", "header_bounty", (90, 0, 300, 100)),
+        ("scrimmage", "header_scrimmage", (90, 0, 320, 100)),
+        ("commission", "header_commission", (90, 0, 300, 100)),
+        ("mission", "header_mission", (90, 0, 300, 100)),
+        ("crafting", "header_crafting", (90, 0, 300, 100)),
+        ("schedule_map", "header_schedule_map", (90, 0, 300, 100)),
+        ("schedule", "header_schedule", (90, 0, 220, 100)),
+        ("mail", "header_mail", (90, 0, 240, 100)),
+        ("tasks", "header_tasks", (90, 0, 300, 100)),
+    ]
+    for screen_name, tmpl_name, roi in checks:
+        if match_template(screen, tmpl_name, roi=roi, threshold=0.80).found:
+            if screen_name == "schedule_map" and use_ocr and find_modal_close_x(screen, threshold=0.80).found:
+                modal_boxes = ocr_recognize(screen, roi=(760, 100, 400, 120), min_score=0.55)
+                if has_any_text(modal_boxes, ("全部日程",)):
+                    return "schedule_all"
+                if has_any_text(modal_boxes, ("日程信息",)):
+                    return "schedule_info"
+                if has_any_text(modal_boxes, ("日程报告",)):
+                    return "schedule_report"
+            if screen_name == "crafting" and use_ocr and find_modal_close_x(screen, threshold=0.78).found:
+                modal_boxes = ocr_recognize(screen, roi=(740, 90, 440, 130), min_score=0.55)
+                if has_any_text(modal_boxes, ("快速制造",)):
+                    return "quick_craft_modal"
+            return screen_name
+
+    if match_template(screen, "header_cafe", roi=(90, 0, 420, 100), threshold=0.80).found:
+        m1 = match_template(screen, "cafe_goto_1", roi=(175, 115, 145, 80), threshold=0.78)
+        m2 = match_template(screen, "cafe_goto_2", roi=(175, 115, 145, 80), threshold=0.78)
+        if m1.found and (not m2.found or m1.score > m2.score):
+            return "cafe_2"
+        if m2.found:
+            return "cafe_1"
+        return "cafe"
+
+    if is_stage_info_open(screen, threshold=0.78):
+        return "stage_info"
+
+    if use_ocr:
+        return detect_screen_by_ocr(screen)
+
+    return "unknown"
