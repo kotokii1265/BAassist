@@ -40,13 +40,16 @@ def _has_unread_badge(screen: np.ndarray, top_y: int) -> bool:
     return (float(px) / float(crop.shape[0] * crop.shape[1])) >= 0.08
 
 
+_REPLY_NOISE_RE = re.compile(r"[\s|丨lI｜!！\[\]（）()]+")
+
+
 def _find_reply_box(boxes):
-    """Return the bottom-most '回复' header box (tolerating leading '|丨lI' OCR noise)."""
+    """Return the bottom-most '回复' header box (tolerating leading/trailing OCR noise)."""
     candidates = []
     for b in boxes:
-        if not (1080 <= b.cx <= 1700 and 240 <= b.cy <= 920):
+        if not (1080 <= b.cx <= 1700 and 210 <= b.cy <= 930):
             continue
-        cleaned = b.raw_text.strip().lstrip("|丨lI｜").strip()
+        cleaned = _REPLY_NOISE_RE.sub("", b.raw_text)
         if cleaned == "回复":
             candidates.append(b)
     if not candidates:
@@ -80,9 +83,11 @@ def _find_next_unread_row(screen: np.ndarray, start_idx: int = 0):
     return None
 
 
-def _reset_chat_tracking(ctx: FSMContext) -> None:
+def _reset_chat_tracking(ctx: FSMContext, *, reset_reply_scroll: bool = True) -> None:
     ctx.data["idle_ticks"] = 0
     ctx.data["last_chat_crop"] = None
+    if reset_reply_scroll:
+        ctx.data["reply_scrolled"] = False
 
 
 def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -> None:
@@ -203,17 +208,22 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
                         nav.tap(600, nxt[1], wait_after=1.0)
                 return step_continue()
 
-            # 5b. Reply choice box ('回复') — prioritized over older pink story buttons above it
+            # 5b. Reply choice box ('回复') — prioritized over older pink story buttons above it.
+            # Single-option reply cards sit around y≈770..790 already fully visible, so only
+            # swipe when genuinely clipped near the bottom edge (cy >= 835) and at most once.
             reply_box = _find_reply_box(boxes)
             if reply_box is not None:
-                _reset_chat_tracking(ctx)
-                if reply_box.cy >= 770:
+                _reset_chat_tracking(ctx, reset_reply_scroll=False)
+                if reply_box.cy >= 835 and not ctx.data.get("reply_scrolled"):
                     ctx.phase = "scroll_reply_into_view"
-                    nav.swipe(1380, 760, 1380, 400, duration_ms=260, wait_after=0.6)
+                    ctx.data["reply_scrolled"] = True
+                    nav.swipe(1380, 780, 1380, 360, duration_ms=260, wait_after=0.6)
                 else:
                     ctx.phase = "tap_reply"
-                    nav.tap(1430, min(885, reply_box.cy + 80), wait_after=1.8)
+                    ctx.data["reply_scrolled"] = False
+                    nav.tap(1430, min(885, reply_box.cy + 78), wait_after=1.8)
                 return step_continue()
+            ctx.data["reply_scrolled"] = False
 
             # 5c. Pink '进入...的好感故事' button in chat stream (bottom-most)
             pink_story_btn = _find_pink_story_btn(boxes)

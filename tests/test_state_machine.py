@@ -1131,3 +1131,104 @@ def test_momotalk_and_story_fsm_flows_including_combat_skip(tmp_path: Path) -> N
         assert any("战斗关卡" in m for m in sst["logs"])
     finally:
         set_ocr_backend(None)
+
+
+def test_momotalk_single_option_reply_at_bottom_taps_without_swipe_loop(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import momotalk
+
+    def frame_tag(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_single_reply = frame_tag(21)
+    f_clipped_reply = frame_tag(22)
+    f_empty = frame_tag(23)
+    f_lobby = make_mock_screen("lobby")
+    _fill_rect(f_single_reply, (940, 345, 62, 62), (0, 60, 255))
+    _fill_rect(f_clipped_reply, (940, 345, 62, 62), (0, 60, 255))
+
+    ocr_map = {
+        21: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+            # Single-option reply card: header sits at cy=778 (< 835) -> must tap directly with 0 swipes
+            TextBox("｜回复", "｜回复", 0.99, 1170, 755, 86, 46),
+        ],
+        22: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+            # Genuinely clipped reply card stuck at cy=850 -> at most 1 swipe then tap (1430, 885)
+            TextBox("回复！", "回复！", 0.99, 1170, 827, 86, 46),
+        ],
+        23: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(0)", "未读信息(0)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+        ],
+    }
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        # Case A: cy=778 single-option reply -> 0 swipes, taps (1430, 856)
+        clear_ocr_cache()
+        st_a = {"scr": "reply"}
+
+        def tap_a(x: int, y: int) -> None:
+            if st_a["scr"] == "reply":
+                assert 840 <= y <= 875, f"Expected direct tap on single-option reply, got ({x},{y})"
+                st_a["scr"] = "empty"
+            elif st_a["scr"] == "empty" and x >= 1640 and y < 220:
+                st_a["scr"] = "lobby"
+
+        adb_a = ScriptedMockAdb(
+            lambda: {"reply": f_single_reply, "empty": f_empty, "lobby": f_lobby}[st_a["scr"]],
+            on_tap=tap_a,
+        )
+        cfg_a = _fast_config()
+        cfg_a.momotalk.max_chats = 5
+        nav_a = Navigator(
+            adb=adb_a,  # type: ignore[arg-type]
+            config=cfg_a,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        momotalk.run_momotalk(nav_a, timeout=15.0, max_steps=30)
+        assert st_a["scr"] == "lobby"
+        assert len(adb_a.swipes) == 0
+
+        # Case B: cy=850 stuck clipped reply -> max 1 swipe, then taps (1430, 885)
+        clear_ocr_cache()
+        st_b = {"scr": "reply", "tapped_reply": False}
+
+        def tap_b(x: int, y: int) -> None:
+            if st_b["scr"] == "reply":
+                assert y == 885, f"Expected clamped reply tap y=885, got ({x},{y})"
+                st_b["tapped_reply"] = True
+                st_b["scr"] = "empty"
+            elif st_b["scr"] == "empty" and x >= 1640 and y < 220:
+                st_b["scr"] = "lobby"
+
+        adb_b = ScriptedMockAdb(
+            lambda: {"reply": f_clipped_reply, "empty": f_empty, "lobby": f_lobby}[st_b["scr"]],
+            on_tap=tap_b,
+        )
+        cfg_b = _fast_config()
+        cfg_b.momotalk.max_chats = 5
+        nav_b = Navigator(
+            adb=adb_b,  # type: ignore[arg-type]
+            config=cfg_b,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        momotalk.run_momotalk(nav_b, timeout=15.0, max_steps=30)
+        assert st_b["tapped_reply"] is True
+        assert st_b["scr"] == "lobby"
+        assert len(adb_b.swipes) == 1
+    finally:
+        set_ocr_backend(None)
