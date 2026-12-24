@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Set
+from typing import List, Optional, Set
 
 import cv2
 import numpy as np
@@ -23,9 +23,9 @@ from ._story_common import handle_story_skip_step
 
 _UNREAD_COUNT_RE = re.compile(r"未读信息\s*[\(（]\s*(\d+)\s*[\)）]")
 _MOMO_ROW_BADGE_YS = [345, 460, 575, 690, 805]
-_MOMO_ROW_TAP_YS = [380, 492, 608, 723, 839]
 _CHAT_DIFF_THRESHOLD = 2.0
-_IDLE_WAIT_LIMIT = 8
+_LEFT_SCROLL_DIFF_THRESHOLD = 2.0
+_IDLE_WAIT_LIMIT = 2
 
 
 def _has_unread_badge(screen: np.ndarray, top_y: int) -> bool:
@@ -38,6 +38,37 @@ def _has_unread_badge(screen: np.ndarray, top_y: int) -> bool:
     mask2 = cv2.inRange(hsv, (168, 120, 150), (179, 255, 255))
     px = int(cv2.countNonZero(mask1)) + int(cv2.countNonZero(mask2))
     return (float(px) / float(crop.shape[0] * crop.shape[1])) >= 0.08
+
+
+def _find_unread_badge_ys(screen: np.ndarray) -> List[int]:
+    """Find sorted center Y coordinates of all visible red unread badges on the left list."""
+    crop = screen[315:915, 935:1008]
+    if crop.size == 0:
+        return []
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 120, 150), (14, 255, 255)) | cv2.inRange(
+        hsv, (168, 120, 150), (179, 255, 255)
+    )
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    ys: List[int] = []
+    for c in cnts:
+        _x, y, w, h = cv2.boundingRect(c)
+        if w >= 24 and h >= 24 and cv2.contourArea(c) >= 400:
+            ys.append(315 + y + h // 2)
+    ys.sort()
+    return ys
+
+
+def _is_row_selected(screen: np.ndarray, cy: int) -> bool:
+    """Detect the blue-gray highlight of the currently selected row in the left list."""
+    y1 = max(315, cy - 45)
+    y2 = max(y1 + 1, cy - 25)
+    patch = screen[y1:y2, 840:935]
+    if patch.size == 0:
+        return False
+    mean_b, mean_g, mean_r = (float(v) for v in patch.mean(axis=(0, 1)))
+    mean_lum = (mean_b + mean_g + mean_r) / 3.0
+    return 195.0 <= mean_lum <= 236.0 and (mean_b - mean_r) >= 9.0
 
 
 _REPLY_NOISE_RE = re.compile(r"[\s|丨lI｜!！\[\]（）()]+")
@@ -73,16 +104,6 @@ def _find_pink_story_btn(boxes):
     return candidates[-1]
 
 
-def _find_next_unread_row(screen: np.ndarray, start_idx: int = 0):
-    """Return (row_idx, tap_y) for the next unread row starting from start_idx, else None."""
-    n = len(_MOMO_ROW_BADGE_YS)
-    for offset in range(n):
-        idx = (start_idx + offset) % n
-        if _has_unread_badge(screen, _MOMO_ROW_BADGE_YS[idx]):
-            return idx, _MOMO_ROW_TAP_YS[idx]
-    return None
-
-
 def _reset_chat_tracking(ctx: FSMContext, *, reset_reply_scroll: bool = True) -> None:
     ctx.data["idle_ticks"] = 0
     ctx.data["last_chat_crop"] = None
@@ -102,7 +123,43 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
     def _on_story_skipped(ctx: FSMContext) -> None:
         ctx.data["stories_skipped"] = int(ctx.data.get("stories_skipped", 0)) + 1
         ctx.data["cleared_count"] = int(ctx.data.get("cleared_count", 0)) + 1
+        ctx.data["story_counted_for_current"] = True
         _reset_chat_tracking(ctx)
+
+    def _advance_or_scroll_left(
+        ctx: FSMContext,
+        screen: np.ndarray,
+        badge_ys: List[int],
+        after_y: Optional[int],
+    ) -> StepOutcome:
+        unselected = [y for y in badge_ys if not _is_row_selected(screen, y)]
+        target_y: Optional[int] = None
+        if after_y is not None:
+            for y in unselected:
+                if y > after_y + 40:
+                    target_y = y
+                    break
+        elif unselected:
+            target_y = unselected[0]
+
+        if target_y is not None:
+            ctx.phase = "select_next_unread"
+            ctx.data["last_selected_y"] = target_y
+            ctx.data["need_select_unread"] = False
+            ctx.data["left_scroll_stalls"] = 0
+            ctx.data["story_counted_for_current"] = False
+            _reset_chat_tracking(ctx)
+            nav.tap(600, target_y, wait_after=1.2)
+            return step_continue()
+
+        # No unread badge visible below current row -> scroll the left unread list down
+        ctx.phase = "scroll_left_list"
+        ctx.data["prev_left_crop"] = screen[315:915, 340:1010].copy()
+        ctx.data["need_select_unread"] = True
+        ctx.data["last_selected_y"] = None
+        _reset_chat_tracking(ctx)
+        nav.swipe(600, 820, 600, 360, duration_ms=320, wait_after=0.9)
+        return step_continue()
 
     def step(ctx: FSMContext, screen: np.ndarray, cur_screen: str) -> StepOutcome:
         if ctx.data.get("momo_done"):
@@ -143,7 +200,6 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
             return step_continue()
 
         if cur_screen == "momotalk":
-
             # 1. Sort dropdown popup open -> select '未读' and confirm
             if has_any_text(boxes, ("排序",), roi=(320, 300, 200, 90)) and has_any_text(
                 boxes, ("未读",), roi=(720, 390, 240, 100)
@@ -171,18 +227,43 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
                         ctx.data["momo_done"] = True
                         return step_continue()
 
+            badge_ys = _find_unread_badge_ys(screen)
+
             # 4. Ensure sorted by '未读' descending (unread badges at top)
             if not ctx.data.get("sort_checked"):
                 if not has_any_text(boxes, ("未读",), roi=(660, 230, 210, 75)):
                     ctx.phase = "open_sort"
                     nav.tap(765, 265, wait_after=0.8)
                     return step_continue()
-                if not _has_unread_badge(screen, _MOMO_ROW_BADGE_YS[0]) and not ctx.data.get("sort_flipped"):
+                if not badge_ys and not ctx.data.get("sort_flipped"):
                     ctx.phase = "flip_sort"
                     nav.tap(940, 265, wait_after=0.8)
                     ctx.data["sort_flipped"] = True
                     return step_continue()
                 ctx.data["sort_checked"] = True
+                if not badge_ys:
+                    return _advance_or_scroll_left(ctx, screen, badge_ys, after_y=None)
+
+            # 4b. After scrolling the left list, pick the newly revealed top-most unread row
+            if ctx.data.get("need_select_unread"):
+                left_crop = screen[315:915, 340:1010]
+                prev_left = ctx.data.get("prev_left_crop")
+                moved = True
+                if prev_left is not None and prev_left.shape == left_crop.shape:
+                    ldiff = float(
+                        np.mean(np.abs(left_crop.astype(np.float32) - prev_left.astype(np.float32)))
+                    )
+                    moved = ldiff >= _LEFT_SCROLL_DIFF_THRESHOLD
+                if moved:
+                    ctx.data["left_scroll_stalls"] = 0
+                else:
+                    stalls = int(ctx.data.get("left_scroll_stalls", 0)) + 1
+                    ctx.data["left_scroll_stalls"] = stalls
+                    if stalls >= 2:
+                        nav.log("INFO", "左侧未读列表已滑到底部且无更多可处理未读，结束桃信清理")
+                        ctx.data["momo_done"] = True
+                        return step_continue()
+                return _advance_or_scroll_left(ctx, screen, badge_ys, after_y=None)
 
             # 5. Right pane actions
             # 5a. Relationship story preview modal ('进入好感故事' big blue button)
@@ -193,6 +274,7 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
                     nav.log("INFO", "进入学生好感故事")
                     ctx.data["in_story"] = True
                     ctx.data["post_story_wait"] = False
+                    ctx.data["story_counted_for_current"] = False
                     _reset_chat_tracking(ctx)
                     nav.tap(enter_story_btn.cx, enter_story_btn.cy, wait_after=2.5)
                 else:
@@ -200,12 +282,10 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
                     nav.log("INFO", "已关闭好感故事自动跳过，关闭预览并切换下一位学生")
                     nav.tap(1671, 275, wait_after=0.7)
                     ctx.data["cleared_count"] = cleared_count + 1
-                    _reset_chat_tracking(ctx)
-                    cur_idx = int(ctx.data.get("selected_row_idx", 0))
-                    nxt = _find_next_unread_row(screen, start_idx=cur_idx + 1)
-                    if nxt is not None:
-                        ctx.data["selected_row_idx"] = nxt[0]
-                        nav.tap(600, nxt[1], wait_after=1.0)
+                    ctx.data["story_counted_for_current"] = False
+                    return _advance_or_scroll_left(
+                        ctx, screen, badge_ys, after_y=ctx.data.get("last_selected_y")
+                    )
                 return step_continue()
 
             # 5b. Reply choice box ('回复') — prioritized over older pink story buttons above it.
@@ -213,6 +293,7 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
             # swipe when genuinely clipped near the bottom edge (cy >= 835) and at most once.
             reply_box = _find_reply_box(boxes)
             if reply_box is not None:
+                ctx.data["story_counted_for_current"] = False
                 _reset_chat_tracking(ctx, reset_reply_scroll=False)
                 if reply_box.cy >= 835 and not ctx.data.get("reply_scrolled"):
                     ctx.phase = "scroll_reply_into_view"
@@ -229,6 +310,7 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
             pink_story_btn = _find_pink_story_btn(boxes)
             if pink_story_btn is not None:
                 ctx.phase = "open_bond_preview"
+                ctx.data["story_counted_for_current"] = False
                 _reset_chat_tracking(ctx)
                 nav.tap(pink_story_btn.cx, pink_story_btn.cy, wait_after=1.0)
                 return step_continue()
@@ -236,17 +318,9 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
             # 5d. Empty right pane ('请选择成员')
             if has_any_text(boxes, ("请选择成员",), roi=(1120, 480, 480, 180)):
                 ctx.phase = "select_first_unread"
-                _reset_chat_tracking(ctx)
-                nxt = _find_next_unread_row(screen, start_idx=0)
-                if nxt is None:
-                    nav.log("INFO", "左侧列表前 5 行已无未读红标，结束桃信清理")
-                    ctx.data["momo_done"] = True
-                    return step_continue()
-                ctx.data["selected_row_idx"] = nxt[0]
-                nav.tap(600, nxt[1], wait_after=1.2)
-                return step_continue()
+                return _advance_or_scroll_left(ctx, screen, badge_ys, after_y=None)
 
-            # 5e. Typing/animation detection & patient bottom-scrolling before advancing
+            # 5e. Typing/animation detection — NO repeated right-pane swipes!
             chat_crop = screen[240:920, 1060:1700]
             prev_crop = ctx.data.get("last_chat_crop")
             if prev_crop is not None and prev_crop.shape == chat_crop.shape:
@@ -261,34 +335,28 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
 
             idle_ticks = int(ctx.data.get("idle_ticks", 0)) + 1
             ctx.data["idle_ticks"] = idle_ticks
-            if idle_ticks in (2, 4):
-                ctx.phase = "scroll_chat_down"
-                nav.swipe(1380, 780, 1380, 320, duration_ms=280, wait_after=0.8)
-                return step_wait()
+            last_y = ctx.data.get("last_selected_y")
             if idle_ticks <= _IDLE_WAIT_LIMIT:
                 ctx.phase = "wait_chat_typing"
                 nav.sleep(1.0)
                 return step_wait()
 
-            # Truly static & bottom-scrolled chat with no reply/story prompt -> advance
-            ctx.data["cleared_count"] = cleared_count + 1
-            _reset_chat_tracking(ctx)
-            cur_idx = int(ctx.data.get("selected_row_idx", 0))
-            nxt = _find_next_unread_row(screen, start_idx=cur_idx + 1)
-            if nxt is None:
-                nav.log("INFO", "左侧列表前 5 行已无未读红标，结束桃信清理")
-                ctx.data["momo_done"] = True
-                return step_continue()
-            ctx.phase = "select_next_unread"
-            ctx.data["selected_row_idx"] = nxt[0]
-            nav.tap(600, nxt[1], wait_after=1.2)
-            return step_continue()
+            # Red badge persists while staying on the same chat; tapping the next unselected
+            # student clears it automatically. Avoid double-counting if bond story already counted.
+            if not ctx.data.get("story_counted_for_current"):
+                ctx.data["cleared_count"] = cleared_count + 1
+            ctx.data["story_counted_for_current"] = False
+            return _advance_or_scroll_left(ctx, screen, badge_ys, after_y=last_y)
 
         if cur_screen == "lobby":
             ctx.phase = "enter_momotalk"
             ctx.data["sort_checked"] = False
             ctx.data["sort_flipped"] = False
-            ctx.data["selected_row_idx"] = 0
+            ctx.data["last_selected_y"] = None
+            ctx.data["need_select_unread"] = False
+            ctx.data["prev_left_crop"] = None
+            ctx.data["left_scroll_stalls"] = 0
+            ctx.data["story_counted_for_current"] = False
             _reset_chat_tracking(ctx)
             nav.log("INFO", "进入桃信")
             momo_box = find_text(screen, ("桃信",), roi=(160, 170, 140, 120))

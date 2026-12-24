@@ -1,5 +1,20 @@
 # 更新日志 (CHANGELOG)
 
+## v0.2.2-test（2026-12-25）
+
+### 优化与修复
+- **优化桃信对话结束判定与左侧未读列表翻页**（`src/tasks/momotalk.py`）：
+  - 移除右侧聊天区静止时的重复下滑确认，静态等待缩短至约 2 秒（`_IDLE_WAIT_LIMIT = 2`），不再依赖当前选中行红标消失（仅在 `回复` 框真正贴底截断 `cy >= 835` 时保留最多 1 次滑动）；
+  - 新增 `story_counted_for_current` 标记，好感故事跳过后切走时不再重复计入清理上限；
+  - 新增左侧未读红标动态坐标检测（`_find_unread_badge_ys`）与自动下滑翻页（`SWIPE (600, 820) → (600, 360)`），突破原固定 5 行上限；
+  - 新增选中行蓝灰高亮识别（`_is_row_selected`），翻页后自动跳过仍带红标的当前选中行，不会重复点回去。
+
+### 验证与测试
+- 离线回归：`compileall` 通过、`tools/test_fsm_offline.py` `5/5` 通过、`pytest` **`103 passed`**。
+- MuMu 12（`127.0.0.1:16416`）实机验证：`run_momotalk`（`max_chats=6, skip_story=False`）全程 **`right_swipes=0`**、**`left_swipes=1`**，顺利跨过前 5 位学生并干净返回大厅。
+
+---
+
 ## v0.2.1-test（2026-12-25）
 
 ### 问题修复

@@ -1232,3 +1232,123 @@ def test_momotalk_single_option_reply_at_bottom_taps_without_swipe_loop(tmp_path
         assert len(adb_b.swipes) == 1
     finally:
         set_ocr_backend(None)
+
+
+def test_momotalk_no_right_swipes_after_finish_and_scrolls_left_list(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import momotalk
+
+    def frame_tag(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_select = frame_tag(31)
+    f_row0_done = frame_tag(32)
+    f_row4_done = frame_tag(33)
+    f_scrolled = frame_tag(34)
+    f_empty = frame_tag(35)
+    f_lobby = make_mock_screen("lobby")
+
+    # Initial viewport: badges at y=376 (row 0) and y=839 (row 4), unselected white rows
+    _fill_rect(f_select, (840, 330, 95, 25), (248, 247, 243))
+    _fill_rect(f_select, (840, 793, 95, 25), (248, 247, 243))
+    _fill_rect(f_select, (945, 355, 50, 42), (0, 60, 255))
+    _fill_rect(f_select, (945, 818, 50, 42), (0, 60, 255))
+    # Row 0 finished -> red badge STILL visible while selected (blue-gray highlight!)
+    _fill_rect(f_row0_done, (840, 330, 95, 25), (233, 229, 218))
+    _fill_rect(f_row0_done, (840, 793, 95, 25), (248, 247, 243))
+    _fill_rect(f_row0_done, (945, 355, 50, 42), (0, 60, 255))
+    _fill_rect(f_row0_done, (945, 818, 50, 42), (0, 60, 255))
+    # Row 4 finished -> blue-gray highlight on row 4, badge still visible while selected
+    _fill_rect(f_row4_done, (840, 793, 95, 25), (233, 229, 218))
+    _fill_rect(f_row4_done, (945, 818, 50, 42), (0, 60, 255))
+    # After scrolling left list -> previously selected student scrolled up to y=377 (still blue-gray + badge!),
+    # while new unselected student appears at y=493 (white + badge!) -> MUST skip y=377 and tap y=493!
+    _fill_rect(f_scrolled, (360, 340, 400, 400), (95, 95, 95))
+    _fill_rect(f_scrolled, (840, 330, 95, 25), (233, 229, 218))
+    _fill_rect(f_scrolled, (945, 355, 50, 42), (0, 60, 255))
+    _fill_rect(f_scrolled, (840, 448, 95, 25), (248, 247, 243))
+    _fill_rect(f_scrolled, (945, 472, 50, 42), (0, 60, 255))
+
+    ocr_map = {
+        31: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(3)", "未读信息(3)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+            TextBox("请选择成员", "请选择成员", 0.99, 1300, 560, 180, 46),
+        ],
+        32: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(2)", "未读信息(2)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+        ],
+        33: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+        ],
+        34: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+        ],
+        35: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(0)", "未读信息(0)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+        ],
+    }
+
+    st = {"scr": "select", "selected_scrolled": False}
+
+    def on_tap(x: int, y: int) -> None:
+        if st["scr"] == "select" and 500 <= x <= 700 and 340 <= y <= 415:
+            st["scr"] = "row0"
+        elif st["scr"] == "row0" and 500 <= x <= 700 and 800 <= y <= 875:
+            st["scr"] = "row4"
+        elif st["scr"] == "scrolled" and 500 <= x <= 700:
+            assert 460 <= y <= 525, f"Must skip still-selected row at y=377 and tap y=493, got ({x},{y})"
+            st["selected_scrolled"] = True
+            st["scr"] = "empty"
+        elif st["scr"] == "empty" and x >= 1640 and y < 220:
+            st["scr"] = "lobby"
+
+    class LeftScrollMockAdb(ScriptedMockAdb):
+        def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 320) -> None:
+            super().swipe(x1, y1, x2, y2, duration_ms=duration_ms)
+            if x1 == 600 and y1 > y2 and st["scr"] == "row4":
+                st["scr"] = "scrolled"
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        adb = LeftScrollMockAdb(
+            lambda: {
+                "select": f_select,
+                "row0": f_row0_done,
+                "row4": f_row4_done,
+                "scrolled": f_scrolled,
+                "empty": f_empty,
+                "lobby": f_lobby,
+            }[st["scr"]],
+            on_tap=on_tap,
+        )
+        cfg = _fast_config()
+        cfg.momotalk.max_chats = 10
+        nav = Navigator(
+            adb=adb,  # type: ignore[arg-type]
+            config=cfg,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        momotalk.run_momotalk(nav, timeout=15.0, max_steps=40)
+        assert st["selected_scrolled"] is True
+        assert st["scr"] == "lobby"
+        # ZERO right-pane swipes!
+        assert not [s for s in adb.swipes if s[0] >= 1050]
+        # Exactly 1 left-list swipe down
+        assert [(600, 820, 600, 360)] == adb.swipes
+    finally:
+        set_ocr_backend(None)
