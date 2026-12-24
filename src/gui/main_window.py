@@ -39,6 +39,7 @@ from ..config import (
     BOUNTY_LOCATIONS,
     COMMISSION_TYPES,
     DEFAULT_CONFIG_PATH,
+    DEFAULT_DISABLED_TASKS,
     SCRIMMAGE_ACADEMIES,
     TASK_ORDER,
     AppConfig,
@@ -182,6 +183,7 @@ class MainWindow(QMainWindow):
         self.task_checks: Dict[str, QCheckBox] = {}
         self.task_badges: Dict[str, QLabel] = {}
         self.hard_tab_checks: Dict[int, QCheckBox] = {}
+        self.normal_tab_checks: Dict[int, QCheckBox] = {}
         self._loading_ui = False
 
         self.setWindowTitle("BAassist - 碧蓝档案国服官服日常助手 (MuMu 12 · 1080p)")
@@ -308,8 +310,9 @@ class MainWindow(QMainWindow):
         # Right Panel: Settings Tabs
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_tab_sweeps(), "悬赏 / 学院 / 委托")
-        self.tabs.addTab(self._build_tab_hard_craft_pvp(), "困难 / 制造 / 竞技场")
+        self.tabs.addTab(self._build_tab_hard_craft_pvp(), "扫荡 / 制造 / 竞技场")
         self.tabs.addTab(self._build_tab_schedule_cafe(), "日程 / 咖啡厅")
+        self.tabs.addTab(self._build_tab_momotalk_story(), "桃信 / 剧情")
         self.tabs.addTab(self._build_tab_advanced(), "高级设置")
         top_layout.addWidget(self.tabs, 6)
 
@@ -451,6 +454,32 @@ class MainWindow(QMainWindow):
         hl.addWidget(self.chk_hard_max)
         layout.addWidget(hard_box)
 
+        # Normal Quick Sweep
+        norm_box = QGroupBox("普通一键快速战斗 (默认不勾选，与困难复用同一预设弹窗)")
+        nl = QVBoxLayout(norm_box)
+        ntab_row = QHBoxLayout()
+        ntab_row.addWidget(QLabel("勾选预设组:"))
+        for i in range(1, 8):
+            chk = QCheckBox(str(i))
+            chk.stateChanged.connect(self._save_ui_to_config)
+            self.normal_tab_checks[i] = chk
+            ntab_row.addWidget(chk)
+        ntab_row.addStretch(1)
+        nl.addLayout(ntab_row)
+
+        ncnt_row = QHBoxLayout()
+        self.chk_normal_max = QCheckBox("点击『最大值』(耗尽当前体力或上限)")
+        self.chk_normal_max.stateChanged.connect(self._on_max_toggled)
+        self.spn_normal_cnt = QSpinBox()
+        self.spn_normal_cnt.setRange(1, 99)
+        self.spn_normal_cnt.valueChanged.connect(self._save_ui_to_config)
+        ncnt_row.addWidget(self.chk_normal_max)
+        ncnt_row.addWidget(QLabel("指定次数:"))
+        ncnt_row.addWidget(self.spn_normal_cnt)
+        ncnt_row.addStretch(1)
+        nl.addLayout(ncnt_row)
+        layout.addWidget(norm_box)
+
         # Crafting
         craft_box = QGroupBox("制造工坊")
         crf = QGridLayout(craft_box)
@@ -558,6 +587,58 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _build_tab_momotalk_story(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+
+        momo_box = QGroupBox("桃信清理 (默认不勾选)")
+        mf = QFormLayout(momo_box)
+        self.spn_momo_max = QSpinBox()
+        self.spn_momo_max.setRange(0, 500)
+        self.spn_momo_max.setSpecialValueText("0 (不限)")
+        self.spn_momo_max.valueChanged.connect(self._save_ui_to_config)
+
+        self.chk_momo_skip_story = QCheckBox("自动进入并跳过解锁的好感故事（领取青辉石）")
+        self.chk_momo_skip_story.stateChanged.connect(self._save_ui_to_config)
+
+        momo_note = QLabel("说明：按『未读』排序依次回复学生消息，若开启跳过好感故事会自动点击菜单→跳过→确认。")
+        momo_note.setWordWrap(True)
+        momo_note.setStyleSheet("color: #475569; font-weight: normal;")
+
+        mf.addRow("单次最多推进段数:", self.spn_momo_max)
+        mf.addRow(self.chk_momo_skip_story)
+        mf.addRow(momo_note)
+        layout.addWidget(momo_box)
+
+        story_box = QGroupBox("剧情清理 (默认不勾选)")
+        stf = QFormLayout(story_box)
+        self.chk_story_mini = QCheckBox("清理『小故事』未读剧情")
+        self.chk_story_mini.stateChanged.connect(self._save_ui_to_config)
+        self.chk_story_group = QCheckBox("清理『社团故事』未读剧情")
+        self.chk_story_group.stateChanged.connect(self._save_ui_to_config)
+        self.chk_story_main = QCheckBox("清理『主线故事』未读剧情（自动跳过战斗关）")
+        self.chk_story_main.stateChanged.connect(self._save_ui_to_config)
+
+        self.spn_story_max = QSpinBox()
+        self.spn_story_max.setRange(0, 500)
+        self.spn_story_max.setSpecialValueText("0 (不限)")
+        self.spn_story_max.valueChanged.connect(self._save_ui_to_config)
+
+        story_note = QLabel("说明：仅处理带『新』标记的未读纯剧情关卡；遇到需要手动战斗的章节会自动跳过。")
+        story_note.setWordWrap(True)
+        story_note.setStyleSheet("color: #475569; font-weight: normal;")
+
+        stf.addRow(self.chk_story_mini)
+        stf.addRow(self.chk_story_group)
+        stf.addRow(self.chk_story_main)
+        stf.addRow("单次最多跳过话数:", self.spn_story_max)
+        stf.addRow(story_note)
+        layout.addWidget(story_box)
+
+        layout.addStretch(1)
+        return page
+
     def _build_tab_advanced(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -574,7 +655,7 @@ class MainWindow(QMainWindow):
         self.spn_delay.valueChanged.connect(self._save_ui_to_config)
 
         self.spn_timeout = QDoubleSpinBox()
-        self.spn_timeout.setRange(5.0, 60.0)
+        self.spn_timeout.setRange(5.0, 120.0)
         self.spn_timeout.setSingleStep(1.0)
         self.spn_timeout.valueChanged.connect(self._save_ui_to_config)
 
@@ -601,7 +682,7 @@ class MainWindow(QMainWindow):
             self.spn_timeout.setValue(float(c.adb.wait_timeout))
 
             for tid, chk in self.task_checks.items():
-                chk.setChecked(c.enabled_tasks.get(tid, True))
+                chk.setChecked(c.enabled_tasks.get(tid, tid not in DEFAULT_DISABLED_TASKS))
 
             self.cmb_bounty_loc.setCurrentText(c.bounty.location)
             self.cmb_bounty_stage.setCurrentIndex(max(0, min(9, c.bounty.stage - 1)))
@@ -622,6 +703,11 @@ class MainWindow(QMainWindow):
                 chk.setChecked(idx in c.hard_sweep.preset_tabs)
             self.chk_hard_max.setChecked(c.hard_sweep.use_max)
 
+            for idx, chk in self.normal_tab_checks.items():
+                chk.setChecked(idx in c.normal_sweep.preset_tabs)
+            self.chk_normal_max.setChecked(c.normal_sweep.use_max)
+            self.spn_normal_cnt.setValue(int(c.normal_sweep.count))
+
             self.cmb_craft_preset.setCurrentIndex(max(0, min(2, c.crafting.preset_tab - 1)))
             self.chk_craft_max.setChecked(c.crafting.use_max)
             self.spn_craft_cnt.setValue(int(c.crafting.count))
@@ -639,6 +725,13 @@ class MainWindow(QMainWindow):
             self.chk_cafe_invite.setChecked(c.cafe.use_invite)
             self.spn_cafe1_slot.setValue(int(c.cafe.cafe1_invite_slot))
             self.spn_cafe2_slot.setValue(int(c.cafe.cafe2_invite_slot))
+
+            self.spn_momo_max.setValue(int(c.momotalk.max_chats))
+            self.chk_momo_skip_story.setChecked(c.momotalk.skip_story)
+            self.chk_story_mini.setChecked(c.story.include_mini)
+            self.chk_story_group.setChecked(c.story.include_group)
+            self.chk_story_main.setChecked(c.story.include_main)
+            self.spn_story_max.setValue(int(c.story.max_episodes))
         finally:
             self._loading_ui = False
         self._sync_spin_enabled_states()
@@ -647,6 +740,7 @@ class MainWindow(QMainWindow):
         self.spn_bounty_cnt.setEnabled(not self.chk_bounty_max.isChecked())
         self.spn_scr_cnt.setEnabled(not self.chk_scr_max.isChecked())
         self.spn_com_cnt.setEnabled(not self.chk_com_max.isChecked())
+        self.spn_normal_cnt.setEnabled(not self.chk_normal_max.isChecked())
         self.spn_craft_cnt.setEnabled(not self.chk_craft_max.isChecked())
 
     def _on_max_toggled(self) -> None:
@@ -685,6 +779,11 @@ class MainWindow(QMainWindow):
         c.hard_sweep.preset_tabs = tabs or [2]
         c.hard_sweep.use_max = self.chk_hard_max.isChecked()
 
+        ntabs = [idx for idx, chk in self.normal_tab_checks.items() if chk.isChecked()]
+        c.normal_sweep.preset_tabs = ntabs or [1]
+        c.normal_sweep.use_max = self.chk_normal_max.isChecked()
+        c.normal_sweep.count = int(self.spn_normal_cnt.value())
+
         c.crafting.preset_tab = int(self.cmb_craft_preset.currentData() or 1)
         c.crafting.use_max = self.chk_craft_max.isChecked()
         c.crafting.count = int(self.spn_craft_cnt.value())
@@ -702,6 +801,13 @@ class MainWindow(QMainWindow):
         c.cafe.use_invite = self.chk_cafe_invite.isChecked()
         c.cafe.cafe1_invite_slot = int(self.spn_cafe1_slot.value())
         c.cafe.cafe2_invite_slot = int(self.spn_cafe2_slot.value())
+
+        c.momotalk.max_chats = int(self.spn_momo_max.value())
+        c.momotalk.skip_story = self.chk_momo_skip_story.isChecked()
+        c.story.include_mini = self.chk_story_mini.isChecked()
+        c.story.include_group = self.chk_story_group.isChecked()
+        c.story.include_main = self.chk_story_main.isChecked()
+        c.story.max_episodes = int(self.spn_story_max.value())
 
         c.save(self.config_path)
 

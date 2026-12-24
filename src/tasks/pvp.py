@@ -51,13 +51,22 @@ def parse_pvp_tickets_and_cooldown(screen: np.ndarray) -> Tuple[Optional[Tuple[i
 
 def run_pvp(
     nav: Navigator,
-    timeout: float = 240.0,
-    max_steps: int = 200,
+    timeout: Optional[float] = None,
+    max_steps: Optional[int] = None,
     cooldown_wait: float = 62.0,
 ) -> None:
     pvp_cfg = nav.config.pvp
     target_battles = max(0, int(pvp_cfg.battles))
     slot_xy = OPPONENT_SLOTS.get(pvp_cfg.opponent_slot, OPPONENT_SLOTS[1])
+    if timeout is None:
+        per_battle = 95.0 if pvp_cfg.skip_battle else 190.0
+        effective_timeout = max(240.0, 90.0 + target_battles * per_battle)
+    else:
+        effective_timeout = float(timeout)
+    if max_steps is None:
+        effective_max_steps = max(200, 80 + target_battles * (50 if pvp_cfg.skip_battle else 120))
+    else:
+        effective_max_steps = int(max_steps)
 
     def passthrough(ctx: FSMContext) -> Set[str]:
         battles_done = int(ctx.data.get("battles_done", 0))
@@ -306,7 +315,7 @@ def run_pvp(
 
         if cur_screen == "unknown" and ctx.data.get("waiting_battle_end"):
             ctx.phase = "battle_wait"
-            nav.tap(960, 920, wait_after=1.1)
+            nav.tap(960, 920, wait_after=1.8)
             return step_wait()
 
         if cur_screen != "unknown":
@@ -320,6 +329,6 @@ def run_pvp(
         nav=nav,
         step_fn=step,
         passthrough_fn=passthrough,
-        timeout=timeout,
-        max_steps=max_steps,
+        timeout=effective_timeout,
+        max_steps=effective_max_steps,
     ).run()

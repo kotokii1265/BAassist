@@ -80,20 +80,51 @@ def run_cafe(nav: Navigator, timeout: float = 150.0, max_steps: int = 120) -> No
     def _reset_pat_counters(ctx: FSMContext) -> None:
         ctx.data["pat_count"] = 0
         ctx.data["zero_sym_checks"] = 0
+        ctx.data["blocked_syms"] = []
+        ctx.data["last_sym_xy"] = None
+        ctx.data["same_sym_attempts"] = 0
+
+    _PAT_OFFSETS = ((0, 0), (18, 22), (-16, 20), (30, 8))
 
     def _pat_step(ctx: FSMContext, screen: np.ndarray, cafe_label: str, done_key: str) -> StepOutcome:
         pat_count = int(ctx.data.get("pat_count", 0))
         if pat_count < max_pats_per_round:
-            symbols = detect_cafe_head_symbols(screen)
+            blocked = ctx.data.setdefault("blocked_syms", [])
+            symbols = [
+                sym
+                for sym in detect_cafe_head_symbols(screen)
+                if not any(abs(sym.x - bx) < 35 and abs(sym.y - by) < 35 for bx, by in blocked)
+            ]
             if symbols:
                 target = symbols[0]
                 ctx.data["zero_sym_checks"] = 0
+                last_xy = ctx.data.get("last_sym_xy")
+                if last_xy is not None and abs(target.x - last_xy[0]) < 35 and abs(target.y - last_xy[1]) < 35:
+                    attempts = int(ctx.data.get("same_sym_attempts", 0)) + 1
+                else:
+                    attempts = 0
+                ctx.data["last_sym_xy"] = (target.x, target.y)
+                ctx.data["same_sym_attempts"] = attempts
+
+                if attempts >= len(_PAT_OFFSETS):
+                    blocked.append((target.x, target.y))
+                    ctx.data["last_sym_xy"] = None
+                    ctx.data["same_sym_attempts"] = 0
+                    nav.log(
+                        "INFO",
+                        f"{cafe_label}: 该位置连续尝试 {len(_PAT_OFFSETS)} 次仍未消散（可能被遮挡），暂跳过该符号",
+                    )
+                    return step_continue()
+
+                dx, dy = _PAT_OFFSETS[attempts]
+                tx = max(180, min(1880, target.tap_x + dx))
+                ty = max(170, min(915, target.tap_y + dy))
                 ctx.data["pat_count"] = pat_count + 1
                 nav.log(
                     "INFO",
-                    f"{cafe_label}: 检测到头顶符号 ({target.x},{target.y}) [置信度 {target.score:.2f}]，点击摸头",
+                    f"{cafe_label}: 检测到头顶符号 ({target.x},{target.y}) [置信度 {target.score:.2f}]，点击摸头 ({tx},{ty})",
                 )
-                nav.tap(target.tap_x, target.tap_y, wait_after=0.8, jitter=1)
+                nav.tap(tx, ty, wait_after=0.8, jitter=1)
                 return step_continue()
 
             zero_checks = int(ctx.data.get("zero_sym_checks", 0)) + 1

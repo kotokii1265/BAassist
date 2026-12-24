@@ -188,9 +188,10 @@ def detect_cafe_head_symbols(
     hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
     ym = cv2.inRange(hsv, (19, 120, 140), (32, 255, 255))
 
-    # Exclude Cafe HUD elements (top bar, bottom toolbar, left visit buttons, top-right zoom)
+    # Exclude Cafe HUD elements (top bar, split bottom toolbar/HUD, left visit buttons)
     ym[:145, :] = 0
-    ym[900:, :] = 0
+    ym[945:, :1180] = 0
+    ym[865:, 1180:] = 0
     ym[:500, :165] = 0
 
     candidates: List[Tuple[int, int, int, int, float]] = []
@@ -219,7 +220,7 @@ def detect_cafe_head_symbols(
             continue
         # Student head/body sits slightly below and to the right of the 3-ray symbol
         tap_x = max(180, min(1880, sx + sw + 10))
-        tap_y = max(170, min(880, sy + int(sh * 0.72)))
+        tap_y = max(170, min(915, sy + int(sh * 0.72)))
         results.append(
             CafeSymbol(
                 x=sx,
@@ -304,6 +305,18 @@ def analyze_schedule_grid(screen: np.ndarray) -> List[ScheduleCardInfo]:
     return cards
 
 
+def _is_momotalk_header_bar(screen: np.ndarray) -> bool:
+    """Detect the wide pink top header bar of the MomoTalk overlay."""
+    crop = screen[145:205, 400:1500]
+    if crop.size == 0:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask1 = cv2.inRange(hsv, (160, 60, 140), (179, 255, 255))
+    mask2 = cv2.inRange(hsv, (0, 60, 140), (8, 255, 255))
+    pink_px = int(cv2.countNonZero(mask1)) + int(cv2.countNonZero(mask2))
+    return (float(pink_px) / float(crop.shape[0] * crop.shape[1])) > 0.65
+
+
 def is_lobby(screen: np.ndarray) -> bool:
     """Return True when the main Lobby (not dimmed by Social or an overlay modal) is active."""
     if match_template(screen, "social_club_card", roi=(220, 420, 350, 180), threshold=0.78).found:
@@ -312,6 +325,13 @@ def is_lobby(screen: np.ndarray) -> bool:
         return False
     if find_modal_close_x(screen, threshold=0.82).found:
         return False
+    if _is_momotalk_header_bar(screen):
+        return False
+    bot_bar = screen[980:1060, 80:200]
+    if bot_bar.size > 0:
+        bot_v = float(np.mean(cv2.cvtColor(bot_bar, cv2.COLOR_BGR2HSV)[:, :, 2]))
+        if bot_v < 95.0:
+            return False
     return (
         match_template(screen, "lobby_campaign", roi=(1690, 860, 220, 100), threshold=0.78).found
         or match_template(screen, "lobby_nav_cafe", roi=(50, 920, 180, 150), threshold=0.78).found
@@ -378,6 +398,13 @@ SCREEN_TO_TASK: Dict[str, str] = {
     "free_pack_modal": "free_pack",
     "mail": "mail",
     "tasks": "tasks_claim",
+    "momotalk": "momotalk",
+    "story_hub": "story",
+    "story_main": "story",
+    "story_mini": "story",
+    "story_group": "story",
+    "story_episodes": "story",
+    "story_info": "story",
 }
 
 
@@ -445,12 +472,36 @@ def detect_screen_by_ocr(screen: np.ndarray) -> str:
     # 2. Top-layer sweep completion & reward/bond-up banners
     if has_any_text(boxes, ("快速战斗完成",), roi=(420, 70, 1080, 240)):
         return "sweep_done"
-    if has_any_text(boxes, ("获得奖励", "奖励获取")):
+    if has_any_text(boxes, ("获得奖励", "奖励获取"), roi=(700, 140, 520, 180)):
         return "reward"
     if has_any_text(boxes, ("好感等级提升", "羁绊等级提升")):
         return "bond_up"
 
     # 3. Modal titles in center-top header region (top-most overlays before underlying modals)
+    if has_any_text(boxes, ("是否跳过该故事",), roi=(550, 560, 820, 200)) or (
+        has_any_text(boxes, ("概要",), roi=(820, 160, 280, 100))
+        and has_any_text(boxes, ("取消",), roi=(600, 720, 340, 140), exact=True)
+        and has_any_text(boxes, ("确认",), roi=(980, 720, 340, 140), exact=True)
+    ):
+        return "story_skip_confirm"
+    if has_any_text(boxes, ("自动",), roi=(1500, 10, 220, 100), exact=True) and has_any_text(
+        boxes, ("菜单",), roi=(1700, 10, 220, 100), exact=True
+    ):
+        return "story_play"
+    if (
+        has_any_text(boxes, ("桃信",), roi=(220, 140, 260, 80))
+        and (
+            has_any_text(boxes, ("未读信息", "成员("), roi=(300, 220, 380, 100))
+            or has_any_text(boxes, ("好感故事", "请选择成员", "回复"), roi=(1020, 220, 700, 720))
+        )
+    ) or has_any_text(boxes, ("未读信息",), roi=(300, 220, 380, 100)) or has_any_text(
+        boxes, ("好感故事奖励",), roi=(1050, 560, 620, 130)
+    ):
+        return "momotalk"
+    if has_any_text(boxes, ("剧情信息",), roi=(760, 180, 400, 110)) and has_any_text(
+        boxes, ("进入剧情",), roi=(740, 700, 440, 140)
+    ):
+        return "story_info"
     if has_any_text(boxes, ("沙勒新闻",), roi=(120, 90, 320, 130)):
         return "notice"
     modal_roi: ROI = (420, 70, 1080, 240)
@@ -543,6 +594,18 @@ def detect_screen_by_ocr(screen: np.ndarray) -> str:
         return "mail"
     if has_any_text(boxes, ("小组",), roi=header_roi):
         return "club"
+    if has_any_text(boxes, ("选择剧情",), roi=header_roi):
+        return "story_episodes"
+    if has_any_text(boxes, ("小故事",), roi=header_roi):
+        return "story_mini"
+    if has_any_text(boxes, ("社团故事",), roi=header_roi):
+        return "story_group"
+    if has_any_text(boxes, ("故事",), roi=header_roi):
+        if has_any_text(boxes, ("小故事",), roi=(950, 480, 450, 200)) and has_any_text(
+            boxes, ("社团故事",), roi=(1380, 480, 450, 200)
+        ):
+            return "story_hub"
+        return "story_main"
 
     return "unknown"
 

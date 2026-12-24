@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Set
+from typing import List, Set
 
 import numpy as np
 
@@ -39,11 +39,22 @@ HARD_SWEEP_TAB_XS = {
 HARD_SWEEP_CHECKBOX_X = 1777
 
 
-def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120) -> None:
-    cfg = nav.config.hard_sweep
-    tabs = [int(t) for t in (cfg.preset_tabs or [2]) if int(t) in HARD_SWEEP_TAB_XS]
+def run_quick_sweep(
+    nav: Navigator,
+    task_id: str,
+    label_prefix: str,
+    preset_tabs: List[int],
+    default_tab: int,
+    use_max: bool,
+    count: int = 1,
+    timeout: float = 120.0,
+    max_steps: int = 120,
+) -> None:
+    """Shared one-click quick sweep FSM for Hard and Normal preset tabs."""
+    tabs = [int(t) for t in (preset_tabs or [default_tab]) if int(t) in HARD_SWEEP_TAB_XS]
     if not tabs:
-        tabs = [2]
+        tabs = [default_tab]
+    target_count = max(1, min(99, int(count)))
 
     def passthrough(ctx: FSMContext) -> Set[str]:
         if ctx.data.get("all_tabs_done"):
@@ -66,7 +77,7 @@ def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120)
         if all_done:
             ctx.phase = "return_lobby"
             if cur_screen == "lobby":
-                return step_done("困难一键快速战斗完成")
+                return step_done(f"{label_prefix}一键快速战斗完成")
             if cur_screen == "hard_sweep_modal":
                 close_x = find_modal_close_x(screen, threshold=0.78)
                 if close_x.found:
@@ -83,7 +94,7 @@ def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120)
         ).found:
             tx, ty = find_sweep_done_confirm_xy(screen)
             nav.tap(tx, ty, wait_after=0.7)
-            nav.log("OK", f"困难预设组 {current_tab} 扫荡完成")
+            nav.log("OK", f"{label_prefix}预设组 {current_tab} 扫荡完成")
             ctx.data["awaiting_sweep_result"] = False
             ctx.data["modal_wait_ticks"] = 0
             _reset_tab_flags(ctx)
@@ -95,7 +106,7 @@ def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120)
             if has_any_text(boxes, _HIGH_RISK_SPEND_KEYWORDS, roi=(420, 180, 1080, 680), min_score=0.50):
                 cancel_box = find_text(boxes, ("取消", "关闭"), roi=(0, 120, 1920, 960), exact=True, max_len=4)
                 tx, ty = (cancel_box.cx, cancel_box.cy) if cancel_box is not None else (770, 770)
-                nav.log("WARN", f"困难预设组 {current_tab}: 拦截到高危消费弹窗，点击取消并跳过")
+                nav.log("WARN", f"{label_prefix}预设组 {current_tab}: 拦截到高危消费弹窗，点击取消并跳过")
                 nav.tap(tx, ty, wait_after=0.7)
                 ctx.data["awaiting_sweep_result"] = False
                 _reset_tab_flags(ctx)
@@ -124,11 +135,11 @@ def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120)
                     return step_wait()
                 ctx.data["awaiting_sweep_result"] = False
                 ctx.data["modal_wait_ticks"] = 0
-                return step_unexpected(f"困难预设组 {current_tab}: 点击扫荡后未弹出完成窗口")
+                return step_unexpected(f"{label_prefix}预设组 {current_tab}: 点击扫荡后未弹出完成窗口")
 
             ctx.phase = f"tab_{current_tab}"
             if not ctx.data.get("tab_switched"):
-                nav.log("INFO", f"困难扫荡切换到预设组 {current_tab}")
+                nav.log("INFO", f"{label_prefix}扫荡切换到预设组 {current_tab}")
                 nav.tap(HARD_SWEEP_TAB_XS[current_tab], 247, wait_after=0.6)
                 ctx.data["tab_switched"] = True
                 ctx.data["rows_checked"] = False
@@ -144,17 +155,23 @@ def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120)
                         nav.tap(HARD_SWEEP_CHECKBOX_X, ry, wait_after=0.35)
                     return step_continue()
 
-            if cfg.use_max and not ctx.data.get("max_tapped"):
-                nav.tap_text(
-                    ("最大值", "最大"),
-                    fallback_xy=(1228, 890),
-                    roi=(1120, 840, 200, 100),
-                    wait_after=0.45,
-                    screen=screen,
-                )
+            if not ctx.data.get("max_tapped"):
+                if use_max:
+                    nav.tap_text(
+                        ("最大值", "最大"),
+                        fallback_xy=(1228, 890),
+                        roi=(1120, 840, 200, 100),
+                        wait_after=0.45,
+                        screen=screen,
+                    )
+                    ctx.data["max_tapped"] = True
+                    return step_continue()
+                if target_count > 1:
+                    for _ in range(min(98, target_count - 1)):
+                        nav.tap(1118, 888, wait_after=0.22)
+                    ctx.data["max_tapped"] = True
+                    return step_continue()
                 ctx.data["max_tapped"] = True
-                return step_continue()
-            ctx.data["max_tapped"] = True
 
             if not is_button_yellow(screen, (1490, 855, 360, 90)):
                 nav.log("INFO", f"预设组 {current_tab} 今日已扫荡或体力不足，跳过")
@@ -213,13 +230,28 @@ def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120)
             ctx.phase = "return_lobby_first"
             return nav.return_lobby_step(screen, cur_screen, ctx.data)
 
-        return step_unexpected(f"困难一键扫荡未检测到预期界面 (当前={cur_screen})")
+        return step_unexpected(f"{label_prefix}一键扫荡未检测到预期界面 (当前={cur_screen})")
 
     TaskStateMachine(
-        task_id="hard_sweep",
+        task_id=task_id,
         nav=nav,
         step_fn=step,
         passthrough_fn=passthrough,
         timeout=timeout,
         max_steps=max_steps,
     ).run()
+
+
+def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120) -> None:
+    cfg = nav.config.hard_sweep
+    run_quick_sweep(
+        nav=nav,
+        task_id="hard_sweep",
+        label_prefix="困难",
+        preset_tabs=cfg.preset_tabs,
+        default_tab=2,
+        use_max=cfg.use_max,
+        count=1,
+        timeout=timeout,
+        max_steps=max_steps,
+    )

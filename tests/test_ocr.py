@@ -355,3 +355,55 @@ def test_quick_craft_ocr_fallback_and_zero_sweep_count_guard() -> None:
     assert act_buy is not None
     assert act_buy.kind == "ocr_cancel_risk"
     assert 630 <= act_buy.tap_x <= 870 and 720 <= act_buy.tap_y <= 798
+
+
+def test_story_info_obtainable_reward_not_misclassified_as_reward_banner() -> None:
+    # Regression: '可获得奖励' inside '剧情信息' (y=423) must NOT be misread as '获得奖励!' banner
+    story_info_boxes = [
+        TextBox("剧情信息", "剧情信息", 0.99, 890, 215, 140, 44),
+        TextBox("可获得奖励", "可获得奖励", 0.99, 880, 405, 160, 38),
+        TextBox("进入剧情", "进入剧情", 0.99, 880, 745, 160, 56),
+    ]
+    set_ocr_backend(lambda _: story_info_boxes)
+    try:
+        clear_ocr_cache()
+        assert detect_screen_by_ocr(np.zeros((1080, 1920, 3), dtype=np.uint8)) == "story_info"
+    finally:
+        set_ocr_backend(None)
+
+    # Real top-center '获得奖励!' banner at y=240 MUST still classify as 'reward'
+    reward_boxes = [
+        TextBox("获得奖励!", "获得奖励!", 0.99, 870, 215, 180, 50),
+    ]
+    set_ocr_backend(lambda _: reward_boxes)
+    try:
+        clear_ocr_cache()
+        assert detect_screen_by_ocr(np.zeros((1080, 1920, 3), dtype=np.uint8)) == "reward"
+    finally:
+        set_ocr_backend(None)
+
+
+def test_momotalk_golden_flash_not_misclassified_as_lobby() -> None:
+    from src.vision import is_lobby
+
+    # Dimmed bottom bar under MomoTalk + reward flash must NOT pass is_lobby()
+    dim_lobby = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    for tmpl_name, x, y in [("lobby_campaign", 1735, 892), ("lobby_nav_cafe", 85, 955)]:
+        t = load_image(TEMPLATES_DIR / f"{tmpl_name}.png")
+        dim_lobby[y : y + t.shape[0], x : x + t.shape[1]] = (t.astype(np.float32) * 0.25).astype(np.uint8)
+    assert is_lobby(dim_lobby) is False
+
+    # Golden flash frame hiding pink header but still showing '未读信息(312)' / '好感故事奖励' -> 'momotalk'
+    flash_boxes = [
+        TextBox("未读信息(312)", "未读信息(312)", 0.99, 344, 244, 212, 44),
+        TextBox("好感故事奖励", "好感故事奖励", 0.99, 1278, 606, 195, 40),
+        TextBox("咖啡厅", "咖啡厅", 0.99, 93, 1006, 95, 42),
+        TextBox("日程", "日程", 0.99, 285, 1008, 67, 40),
+        TextBox("业务区", "业务区", 0.99, 1737, 870, 129, 52),
+    ]
+    set_ocr_backend(lambda _: flash_boxes)
+    try:
+        clear_ocr_cache()
+        assert detect_screen_by_ocr(dim_lobby) == "momotalk"
+    finally:
+        set_ocr_backend(None)

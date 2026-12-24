@@ -529,6 +529,13 @@ class TaskStateMachine:
             ctx.last_screen = cur_screen
             ctx.step_count += 1
 
+            if cur_screen == "loading":
+                self.nav.log("INFO", f"[{self.task_id}] 检测到加载画面，等待加载完成...")
+                ctx.unknown_streak = 0
+                ctx.snapshot_saved_for_streak = False
+                self.nav.sleep(0.8)
+                continue
+
             # Layer 1: Global popup interception before task-specific state dispatch
             passthrough = self._get_passthrough(ctx)
             intercepted = intercept_global_popup(
@@ -546,13 +553,6 @@ class TaskStateMachine:
                 self._throttle_loop(iter_start)
                 continue
             ctx.consecutive_popups = 0
-
-            if cur_screen == "loading":
-                self.nav.log("INFO", f"[{self.task_id}] 检测到加载画面，等待加载完成...")
-                ctx.unknown_streak = 0
-                ctx.snapshot_saved_for_streak = False
-                self.nav.sleep(0.8)
-                continue
 
             # Layer 2: Task-specific state transition
             outcome = self.step_fn(ctx, screen, cur_screen)

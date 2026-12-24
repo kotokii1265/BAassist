@@ -7,10 +7,12 @@ from typing import Set
 import numpy as np
 
 from ..navigator import Navigator
+from ..ocr import find_text, has_any_text, ocr_recognize
 from ..state_machine import (
     FSMContext,
     StepOutcome,
     TaskStateMachine,
+    _HIGH_RISK_SPEND_KEYWORDS,
     step_continue,
     step_done,
     step_unexpected,
@@ -53,6 +55,28 @@ def run_crafting(nav: Navigator, timeout: float = 75.0, max_steps: int = 60) -> 
             return nav.return_lobby_step(screen, cur_screen, ctx.data)
 
         if ctx.data.get("awaiting_craft_confirm") and cur_screen == "notice":
+            boxes = ocr_recognize(screen, min_score=0.50)
+            if has_any_text(boxes, _HIGH_RISK_SPEND_KEYWORDS, roi=(420, 180, 1080, 680), min_score=0.50):
+                cancel_box = find_text(boxes, ("取消", "关闭"), roi=(0, 120, 1920, 960), exact=True, max_len=4)
+                tx, ty = (cancel_box.cx, cancel_box.cy) if cancel_box is not None else (770, 770)
+                nav.log("WARN", f"快速制造（预设 {cfg.preset_tab}）: 拦截到高危消费弹窗，点击取消并跳过")
+                nav.tap(tx, ty, wait_after=0.7)
+                ctx.data["craft_done"] = True
+                ctx.data["awaiting_craft_confirm"] = False
+                ctx.phase = "return_lobby"
+                return step_continue()
+            if has_any_text(boxes, ("不足", "无法", "没有", "已满"), roi=(420, 180, 1080, 680), min_score=0.50):
+                btn_box = find_text(boxes, ("确认", "确定", "取消", "关闭"), roi=(0, 120, 1920, 960), exact=True, max_len=4)
+                if btn_box is not None:
+                    nav.tap(btn_box.cx, btn_box.cy, wait_after=0.7)
+                else:
+                    conf = find_confirm_button(screen, threshold=0.80)
+                    nav.tap(*(conf.cx, conf.cy) if conf.found else (960, 770), wait_after=0.7)
+                nav.log("INFO", "快速制造材料不足或制造槽已满，安全跳过")
+                ctx.data["craft_done"] = True
+                ctx.data["awaiting_craft_confirm"] = False
+                ctx.phase = "return_lobby"
+                return step_continue()
             conf = find_confirm_button(screen, threshold=0.80)
             tx, ty = (conf.cx, conf.cy) if conf.found else (1150, 770)
             nav.tap(tx, ty, wait_after=1.0)

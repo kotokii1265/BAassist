@@ -7,6 +7,7 @@ from typing import Set
 import numpy as np
 
 from ..navigator import Navigator
+from ..ocr import find_text, has_any_text, ocr_recognize
 from ..state_machine import (
     FSMContext,
     StepOutcome,
@@ -36,11 +37,53 @@ def run_free_pack(nav: Navigator, timeout: float = 55.0, max_steps: int = 45) ->
                 if close_x.found:
                     nav.tap(close_x.cx, close_x.cy, wait_after=0.6)
                 else:
-                    nav.tap(1515, 180, wait_after=0.6)
+                    nav.tap(1515, 160, wait_after=0.6)
                 return step_continue()
             return nav.return_lobby_step(screen, cur_screen, ctx.data)
 
         if cur_screen == "free_pack_modal":
+            # Check for the purchase confirmation modal FIRST (also titled '购买青辉石')
+            boxes = ocr_recognize(screen, min_score=0.50)
+            is_buy_confirm = has_any_text(
+                boxes,
+                ("是否购买该商品", "商品内容"),
+                roi=(450, 200, 1020, 420),
+                min_score=0.50,
+            )
+            if is_buy_confirm:
+                is_free_pack = has_any_text(
+                    boxes, ("每日免费礼包",), roi=(420, 300, 500, 140), min_score=0.50
+                ) and has_any_text(
+                    boxes, ("免费",), roi=(900, 640, 520, 120), min_score=0.50
+                )
+                if is_free_pack:
+                    ctx.phase = "confirm_free_pack"
+                    conf_box = find_text(
+                        boxes,
+                        ("确认", "确定"),
+                        roi=(950, 720, 420, 160),
+                        exact=True,
+                        min_score=0.50,
+                    )
+                    tx, ty = (conf_box.cx, conf_box.cy) if conf_box is not None else (1145, 800)
+                    nav.log("INFO", "确认领取每日免费礼包（已核验价格为免费）")
+                    ctx.data["confirm_clicked"] = True
+                    nav.tap(tx, ty, wait_after=1.2)
+                    return step_continue()
+
+                cancel_box = find_text(
+                    boxes,
+                    ("取消",),
+                    roi=(550, 720, 420, 160),
+                    exact=True,
+                    min_score=0.50,
+                )
+                tx, ty = (cancel_box.cx, cancel_box.cy) if cancel_box is not None else (775, 800)
+                nav.log("WARN", "检测到非免费商品购买确认框，安全点击取消")
+                ctx.data["pack_done"] = True
+                nav.tap(tx, ty, wait_after=0.7)
+                return step_continue()
+
             if not ctx.data.get("tab_clicked"):
                 ctx.phase = "switch_pack_tab"
                 nav.tap(1355, 275, wait_after=0.8)
@@ -53,7 +96,7 @@ def run_free_pack(nav: Navigator, timeout: float = 55.0, max_steps: int = 45) ->
             ).found
             btn_blue = is_button_blue(screen, (440, 700, 270, 90))
 
-            if tag_found and btn_blue:
+            if tag_found and btn_blue and not ctx.data.get("confirm_clicked"):
                 if not ctx.data.get("claim_clicked"):
                     nav.log("INFO", "领取每日免费礼包")
                     ctx.data["claim_clicked"] = True
@@ -68,13 +111,17 @@ def run_free_pack(nav: Navigator, timeout: float = 55.0, max_steps: int = 45) ->
 
                 nav.log("INFO", "每日免费礼包按钮未变化，关闭窗口")
                 ctx.data["pack_done"] = True
-                nav.tap(1515, 180, wait_after=0.6)
+                nav.tap(1515, 160, wait_after=0.6)
                 return step_continue()
 
-            if ctx.data.get("claim_clicked"):
+            if ctx.data.get("claim_clicked") or ctx.data.get("confirm_clicked"):
                 nav.log("OK", "每日免费礼包已领取")
                 ctx.data["pack_done"] = True
-                nav.tap(1515, 180, wait_after=0.6)
+                close_x = find_modal_close_x(screen, threshold=0.78)
+                if close_x.found:
+                    nav.tap(close_x.cx, close_x.cy, wait_after=0.6)
+                else:
+                    nav.tap(1515, 160, wait_after=0.6)
                 return step_continue()
 
             empty_checks = int(ctx.data.get("empty_checks", 0)) + 1
@@ -89,7 +136,7 @@ def run_free_pack(nav: Navigator, timeout: float = 55.0, max_steps: int = 45) ->
             if close_x.found:
                 nav.tap(close_x.cx, close_x.cy, wait_after=0.6)
             else:
-                nav.tap(1515, 180, wait_after=0.6)
+                nav.tap(1515, 160, wait_after=0.6)
             return step_continue()
 
         if cur_screen == "lobby":

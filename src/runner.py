@@ -23,7 +23,7 @@ from .vision import detect_current_screen, task_for_screen
 LogCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str, str], None]
 
-CAMPAIGN_TASKS = {"pvp", "bounty", "scrimmage", "commission", "hard_sweep"}
+CAMPAIGN_TASKS = {"pvp", "bounty", "scrimmage", "commission", "hard_sweep", "normal_sweep"}
 TASK_NAME_MAP = dict(TASK_ORDER)
 
 
@@ -177,7 +177,7 @@ class DailyRunner:
                 self.on_log("WARN", f"任务『{task_name}』异常跳过: {exc}")
                 all_ok = False
                 try:
-                    nav.ensure_lobby(timeout=8.0)
+                    nav.ensure_lobby(timeout=20.0)
                 except Exception:
                     pass
             except (TaskTimeoutError, TaskFailedError) as exc:
@@ -185,7 +185,7 @@ class DailyRunner:
                 self.on_log("ERROR", f"任务『{task_name}』未完成: {exc}")
                 all_ok = False
                 try:
-                    nav.ensure_lobby(timeout=8.0)
+                    nav.ensure_lobby(timeout=20.0)
                 except Exception:
                     pass
             except Exception as exc:
@@ -206,7 +206,7 @@ class DailyRunner:
                         pass
                 all_ok = False
                 try:
-                    nav.ensure_lobby(timeout=8.0)
+                    nav.ensure_lobby(timeout=20.0)
                 except Exception:
                     pass
 

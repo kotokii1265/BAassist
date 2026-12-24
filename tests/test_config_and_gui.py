@@ -53,11 +53,21 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     cfg.scrimmage.academy = "歌赫娜"
     cfg.scrimmage.stage = 2
     cfg.hard_sweep.preset_tabs = [1, 2, 5]
+    cfg.normal_sweep.preset_tabs = [3, 4]
+    cfg.normal_sweep.use_max = False
+    cfg.normal_sweep.count = 5
+    cfg.momotalk.max_chats = 12
+    cfg.momotalk.skip_story = False
+    cfg.story.include_mini = True
+    cfg.story.include_group = False
+    cfg.story.include_main = True
+    cfg.story.max_episodes = 8
     cfg.schedule.priority_top_regions = 3
     cfg.cafe.visit_cafe2 = False
     cfg.save(cfg_file)
 
     loaded = AppConfig.load(cfg_file)
+    assert loaded.adb.wait_timeout == 60.0
     assert loaded.bounty.location == "高架公路"
     assert loaded.bounty.stage == 7
     assert loaded.bounty.use_max is False
@@ -65,6 +75,15 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert loaded.scrimmage.academy == "歌赫娜"
     assert loaded.scrimmage.stage == 2
     assert loaded.hard_sweep.preset_tabs == [1, 2, 5]
+    assert loaded.normal_sweep.preset_tabs == [3, 4]
+    assert loaded.normal_sweep.use_max is False
+    assert loaded.normal_sweep.count == 5
+    assert loaded.momotalk.max_chats == 12
+    assert loaded.momotalk.skip_story is False
+    assert loaded.story.include_mini is True
+    assert loaded.story.include_group is False
+    assert loaded.story.include_main is True
+    assert loaded.story.max_episodes == 8
     assert loaded.schedule.priority_top_regions == 3
     assert loaded.cafe.visit_cafe2 is False
 
@@ -81,12 +100,24 @@ def test_gui_main_window_offscreen(tmp_path: Path) -> None:
     assert win.spn_sched_top_n.value() == 2
     assert win.hard_tab_checks[2].isChecked()
     assert not win.hard_tab_checks[1].isChecked()
+    assert not win.task_checks["normal_sweep"].isChecked()
+    assert not win.task_checks["momotalk"].isChecked()
+    assert not win.task_checks["story"].isChecked()
+    assert win.task_checks["free_pack"].isChecked()
+    assert win.normal_tab_checks[1].isChecked()
+    assert win.spn_timeout.value() == 60.0
 
     # Modify UI controls and verify persistence to config.json
     win.cmb_bounty_loc.setCurrentText("沙漠铁路")
     win.cmb_bounty_stage.setCurrentIndex(4)  # stage 5
     win.spn_sched_top_n.setValue(4)
     win.hard_tab_checks[3].setChecked(True)
+    win.normal_tab_checks[4].setChecked(True)
+    win.chk_normal_max.setChecked(False)
+    win.spn_normal_cnt.setValue(7)
+    win.spn_momo_max.setValue(15)
+    win.chk_story_group.setChecked(False)
+    win.spn_story_max.setValue(9)
     app.processEvents()
 
     reloaded = AppConfig.load(cfg_file)
@@ -94,6 +125,12 @@ def test_gui_main_window_offscreen(tmp_path: Path) -> None:
     assert reloaded.bounty.stage == 5
     assert reloaded.schedule.priority_top_regions == 4
     assert reloaded.hard_sweep.preset_tabs == [2, 3]
+    assert reloaded.normal_sweep.preset_tabs == [1, 4]
+    assert reloaded.normal_sweep.use_max is False
+    assert reloaded.normal_sweep.count == 7
+    assert reloaded.momotalk.max_chats == 15
+    assert reloaded.story.include_group is False
+    assert reloaded.story.max_episodes == 9
 
     win.close()
 

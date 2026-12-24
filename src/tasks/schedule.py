@@ -37,7 +37,7 @@ def _has_zero_schedule_tickets(screen: np.ndarray) -> bool:
     return False
 
 
-def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -> None:
+def run_schedule(nav: Navigator, timeout: float = 360.0, max_steps: int = 360) -> None:
     cfg = nav.config.schedule
     top_n = max(1, min(11, int(cfg.priority_top_regions)))
 
@@ -66,7 +66,7 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
                 step_dir = 1 if target_region > current_region else -1
                 arrow_xy = (1872, 540) if step_dir > 0 else (48, 540)
                 ctx.data["current_region"] = current_region + step_dir
-                nav.tap(*arrow_xy, wait_after=1.0)
+                nav.tap(*arrow_xy, wait_after=0.75)
                 return step_continue()
             nav.tap(1750, 1005, wait_after=0.8)
             return step_continue()
@@ -74,10 +74,16 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
         return step_unexpected(f"日程切换地区时遇到非地图界面: {cur_screen}")
 
     def _advance_candidate_or_fallback(ctx: FSMContext) -> None:
-        cand_idx = int(ctx.data.get("cand_idx", 0)) + 1
-        ctx.data["cand_idx"] = cand_idx
+        current_key = ctx.data.pop("active_candidate_key", None)
         candidates: List[Tuple[int, int, ScheduleCardInfo]] = ctx.data.get("candidates", [])
-        if cand_idx >= len(candidates):
+        if current_key is not None:
+            candidates = [
+                item
+                for item in candidates
+                if (item[0], item[2].row, item[2].col) != current_key
+            ]
+            ctx.data["candidates"] = candidates
+        if not candidates:
             if cfg.fallback_other_regions and top_n < 11:
                 ctx.data["mode"] = "fallback_regions"
                 ctx.data["fallback_region"] = top_n
@@ -92,7 +98,7 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
         if ctx.data.get("last_tapped_card") == key:
             retries = int(ctx.data.get("last_tap_retries", 0)) + 1
             ctx.data["last_tap_retries"] = retries
-            if retries >= 2:
+            if retries >= 4:
                 unclickable.add(key)
                 _clear_tap_guard(ctx)
                 nav.log(
@@ -103,7 +109,7 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
         else:
             ctx.data["last_tapped_card"] = key
             ctx.data["last_tap_retries"] = 1
-        nav.tap(card.cx, card.cy, wait_after=0.8)
+        nav.tap(card.cx, card.cy, wait_after=0.9)
         return True
 
     def step(ctx: FSMContext, screen: np.ndarray, cur_screen: str) -> StepOutcome:
@@ -221,12 +227,31 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
                 open_cards = [
                     c for c in cards if c.available and (scan_idx, c.row, c.col) not in unclickable
                 ]
-                summary = ", ".join(f"({c.row},{c.col})={c.hearts}人" for c in open_cards)
+                summary = ", ".join(f"({c.row + 1},{c.col + 1})={c.hearts}人" for c in open_cards)
                 nav.log("INFO", f"优先地区 #{scan_idx + 1} 可用教室: [{summary}]")
+
+                # Fast path: execute 3-heart (max affection) classrooms immediately in-place
+                max_heart_cards = [c for c in open_cards if c.hearts >= 3]
+                if max_heart_cards:
+                    best = max_heart_cards[0]
+                    nav.log(
+                        "INFO",
+                        f"即时执行高好感日程: 地区 #{scan_idx + 1} 教室({best.row + 1},{best.col + 1}) [好感学生 {best.hearts} 人]",
+                    )
+                    ctx.data["in_scan_immediate"] = True
+                    if _tap_schedule_card(ctx, scan_idx, best):
+                        return step_continue()
+                    # If just marked unclickable, re-evaluate on next tick
+                    return step_continue()
+
+                ctx.data["in_scan_immediate"] = False
+                scanned_regions: Set[int] = ctx.data.setdefault("scanned_regions", set())
                 candidates: List[Tuple[int, int, ScheduleCardInfo]] = ctx.data.get("candidates", [])
-                for c in open_cards:
-                    candidates.append((scan_idx, c.hearts, c))
-                ctx.data["candidates"] = candidates
+                if scan_idx not in scanned_regions:
+                    scanned_regions.add(scan_idx)
+                    for c in open_cards:
+                        candidates.append((scan_idx, c.hearts, c))
+                    ctx.data["candidates"] = candidates
 
                 if scan_idx + 1 < top_n:
                     ctx.data["scan_region"] = scan_idx + 1
@@ -234,9 +259,8 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
 
                 has_positive = any(h > 0 for _, h, _ in candidates)
                 filtered = [item for item in candidates if (item[1] > 0 or not has_positive)]
-                filtered.sort(key=lambda item: (-item[1], item[0], item[2].row, item[2].col))
                 ctx.data["candidates"] = filtered
-                ctx.data["cand_idx"] = 0
+                ctx.data["active_candidate_key"] = None
                 if filtered:
                     ctx.data["mode"] = "exec_candidates"
                 elif cfg.fallback_other_regions and top_n < 11:
@@ -247,9 +271,13 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
                 return step_continue()
 
             if mode == "exec_candidates":
-                candidates = ctx.data.get("candidates", [])
-                cand_idx = int(ctx.data.get("cand_idx", 0))
-                if cand_idx >= len(candidates):
+                candidates = [
+                    item
+                    for item in ctx.data.get("candidates", [])
+                    if (item[0], item[2].row, item[2].col) not in unclickable
+                ]
+                ctx.data["candidates"] = candidates
+                if not candidates:
                     if cfg.fallback_other_regions and top_n < 11:
                         ctx.data["mode"] = "fallback_regions"
                         ctx.data["fallback_region"] = top_n
@@ -257,9 +285,14 @@ def run_schedule(nav: Navigator, timeout: float = 180.0, max_steps: int = 180) -
                         ctx.data["mode"] = "done"
                     return step_continue()
 
-                target_r, hearts, card = candidates[cand_idx]
+                cur_r = int(ctx.data.get("current_region", 0))
+                candidates.sort(
+                    key=lambda item: (-item[1], abs(item[0] - cur_r), item[0], item[2].row, item[2].col)
+                )
+                target_r, hearts, card = candidates[0]
+                ctx.data["active_candidate_key"] = (target_r, card.row, card.col)
                 ctx.phase = f"exec_r{target_r + 1}_c{card.row + 1}_{card.col + 1}"
-                if cur_screen == "schedule_map" or int(ctx.data.get("current_region", 0)) != target_r:
+                if cur_screen == "schedule_map" or cur_r != target_r:
                     return _switch_step(ctx, screen, cur_screen, target_r)
 
                 live_cards = analyze_schedule_grid(screen)

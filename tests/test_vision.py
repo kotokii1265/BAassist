@@ -229,3 +229,26 @@ def test_schedule_all_without_toast_and_hard_sweep_checkboxes() -> None:
     assert detect_hard_sweep_unchecked_rows(get_video_frame(235.5)) == [583, 706]
     assert detect_hard_sweep_unchecked_rows(get_video_frame(236.5)) == [460]
     assert detect_hard_sweep_unchecked_rows(get_video_frame(237.0)) == []
+
+
+def test_cafe_bottom_center_symbol_allowed_and_bottom_right_masked() -> None:
+    import numpy as np
+    from src.vision import TEMPLATES_DIR, load_image
+
+    mask = load_image(TEMPLATES_DIR / "cafe_symbol_mask.png", cv2.IMREAD_GRAYSCALE)
+    mh, mw = mask.shape[:2]
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    yellow_bgr = (0, 230, 255)
+
+    # Bottom-center symbol at (x=520, y=880) above left/center toolbar -> MUST be detected
+    region_ok = screen[880 : 880 + mh, 520 : 520 + mw]
+    region_ok[mask > 127] = yellow_bgr
+
+    # Bottom-right HUD zone at (x=1300, y=880) -> MUST be masked out
+    region_hud = screen[880 : 880 + mh, 1300 : 1300 + mw]
+    region_hud[mask > 127] = yellow_bgr
+
+    syms = detect_cafe_head_symbols(screen)
+    assert len(syms) == 1
+    assert abs(syms[0].x - 520) <= 5 and abs(syms[0].y - 880) <= 5
+    assert syms[0].tap_y <= 915

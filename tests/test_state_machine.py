@@ -696,3 +696,438 @@ def test_pvp_stops_immediately_on_zero_tickets_and_cancels_purchase(tmp_path: Pa
     assert (_time.monotonic() - t1) < 7.0
     assert pstate["scr"] == "lobby"
     assert any(scr == "notice" and 630 <= x <= 870 and 720 <= y <= 798 for scr, x, y in pstate["taps"])
+
+
+def _render_ocr_text_box_screen(title: str, lines: List[Tuple[str, Tuple[int, int]]]) -> np.ndarray:
+    from PIL import Image, ImageDraw, ImageFont
+
+    font_path = Path(r"C:\Windows\Fonts\msyh.ttc")
+    pil_img = Image.new("RGB", (1920, 1080), (42, 48, 60))
+    draw = ImageDraw.Draw(pil_img)
+    f_b = ImageFont.truetype(str(font_path), 36)
+    if title:
+        draw.text((960, 160), title, fill=(240, 240, 240), font=f_b, anchor="mm")
+    for text, (cx, cy) in lines:
+        draw.text((cx, cy), text, fill=(240, 240, 240), font=f_b, anchor="mm")
+    return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+
+def test_free_pack_confirms_free_and_aborts_paid_pack(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+
+    lobby_img = make_mock_screen("lobby")
+    pack_list_img = make_mock_screen("free_pack_modal", has_free=True)
+    pack_done_img = make_mock_screen("free_pack_modal", has_free=False)
+    confirm_img = make_mock_screen("free_pack_modal", has_free=False)
+    confirm_img[0, 0] = (1, 2, 3)  # unique fingerprint for OCR cache
+
+    # 1. Free pack -> must click 确认 (1145, 800) and complete
+    free_boxes = [
+        TextBox("购买青辉石", "购买青辉石", 0.99, 860, 130, 200, 50),
+        TextBox("是否购买该商品?", "是否购买该商品?", 0.99, 820, 225, 280, 45),
+        TextBox("每日免费礼包", "每日免费礼包", 0.99, 490, 345, 220, 45),
+        TextBox("商品内容", "商品内容", 0.99, 1060, 490, 160, 42),
+        TextBox("免费", "免费", 0.99, 1240, 680, 88, 42),
+        TextBox("取消", "取消", 0.99, 725, 775, 100, 50),
+        TextBox("确认", "确认", 0.99, 1095, 775, 100, 50),
+    ]
+    st = {"scr": "pack_list", "taps": []}
+
+    def fp_screen() -> np.ndarray:
+        return {"lobby": lobby_img, "pack_list": pack_list_img, "confirm": confirm_img, "pack_done": pack_done_img}[st["scr"]].copy()
+
+    def fp_tap(x: int, y: int) -> None:
+        st["taps"].append((st["scr"], x, y))
+        if st["scr"] == "pack_list" and 440 <= x <= 710 and 700 <= y <= 790:
+            st["scr"] = "confirm"
+        elif st["scr"] == "confirm" and 1050 <= x <= 1250 and 750 <= y <= 840:
+            st["scr"] = "pack_done"
+        elif st["scr"] == "pack_done" and x > 1450 and y < 220:
+            st["scr"] = "lobby"
+
+    set_ocr_backend(lambda img: free_boxes if tuple(img[0, 0]) == (1, 2, 3) else [])
+    try:
+        clear_ocr_cache()
+        nav = Navigator(
+            adb=ScriptedMockAdb(fp_screen, on_tap=fp_tap),  # type: ignore[arg-type]
+            config=_fast_config(),
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        free_pack.run_free_pack(nav)
+        assert st["scr"] == "lobby"
+        assert any(scr == "confirm" and 1050 <= x <= 1250 for scr, x, y in st["taps"])
+
+        # 2. Paid pack -> MUST click 取消 (775, 800), NEVER 确认
+        paid_boxes = [
+            TextBox("购买青辉石", "购买青辉石", 0.99, 860, 130, 200, 50),
+            TextBox("是否购买该商品?", "是否购买该商品?", 0.99, 820, 225, 280, 45),
+            TextBox("欢迎礼包", "欢迎礼包", 0.99, 490, 345, 220, 45),
+            TextBox("商品内容", "商品内容", 0.99, 1060, 490, 160, 42),
+            TextBox("3", "3", 0.99, 1240, 680, 60, 42),
+            TextBox("取消", "取消", 0.99, 725, 775, 100, 50),
+            TextBox("确认", "确认", 0.99, 1095, 775, 100, 50),
+        ]
+        st2 = {"scr": "confirm", "taps": []}
+
+        def paid_tap(x: int, y: int) -> None:
+            st2["taps"].append((st2["scr"], x, y))
+            if st2["scr"] == "confirm":
+                assert 650 <= x <= 850, f"MUST click cancel on paid pack, clicked ({x},{y})"
+                st2["scr"] = "pack_done"
+            elif st2["scr"] == "pack_done":
+                st2["scr"] = "lobby"
+
+        set_ocr_backend(lambda img: paid_boxes if tuple(img[0, 0]) == (1, 2, 3) else [])
+        clear_ocr_cache()
+        nav2 = Navigator(
+            adb=ScriptedMockAdb(lambda: {"confirm": confirm_img, "pack_done": pack_done_img, "lobby": lobby_img}[st2["scr"]].copy(), on_tap=paid_tap),  # type: ignore[arg-type]
+            config=_fast_config(),
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        free_pack.run_free_pack(nav2)
+        assert st2["scr"] == "lobby"
+    finally:
+        set_ocr_backend(None)
+
+
+def test_loading_tip_with_recruit_does_not_trigger_risk_guard(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+
+    loading_img = _blank_screen(seed=91)
+    lobby_img = make_mock_screen("lobby")
+    calls = {"i": 0}
+    logs: List[str] = []
+
+    def screen_fn() -> np.ndarray:
+        calls["i"] += 1
+        return loading_img if calls["i"] <= 2 else lobby_img
+
+    loading_boxes = [
+        TextBox("正在加载中...", "正在加载中...", 0.99, 1500, 960, 220, 50),
+        TextBox("还未持有的成员可以通过收集神名文字来进行招募", "还未持有的成员可以通过收集神名文字来进行招募", 0.99, 600, 820, 720, 46),
+    ]
+    set_ocr_backend(lambda img: loading_boxes if img[0, 0, 0] == loading_img[0, 0, 0] else [])
+    try:
+        clear_ocr_cache()
+        adb = ScriptedMockAdb(screen_fn)
+        nav = Navigator(
+            adb=adb,  # type: ignore[arg-type]
+            config=_fast_config(),
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: logs.append(msg),
+            debug_unknown_dir=tmp_path,
+        )
+        TaskStateMachine(
+            task_id="load_guard",
+            nav=nav,
+            step_fn=lambda ctx, scr, cur: step_done("进入大厅") if cur == "lobby" else step_unexpected("x"),
+            timeout=5.0,
+        ).run()
+        assert not any("安全拦截" in m for m in logs)
+        assert len(adb.taps) == 0
+    finally:
+        set_ocr_backend(None)
+
+
+def test_crafting_insufficient_material_notice_skips_safely(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import crafting
+
+    qc_img = _blank_screen(seed=44)
+    _paste_template(qc_img, "modal_quick_craft", 850, 115)
+    _paste_template(qc_img, "modal_close_x", 1785, 130)
+    _fill_rect(qc_img, (1495, 845, 350, 95), YELLOW_BGR)
+
+    notice_img = make_mock_screen("popup_notice", cx=890)
+    notice_img[0, 0] = (9, 8, 7)
+    lobby_img = make_mock_screen("lobby")
+
+    st = {"scr": "quick_craft_modal", "logs": []}
+
+    def c_screen() -> np.ndarray:
+        return {"quick_craft_modal": qc_img, "notice": notice_img, "lobby": lobby_img}[st["scr"]].copy()
+
+    def c_tap(x: int, y: int) -> None:
+        if st["scr"] == "quick_craft_modal" and 1495 <= x <= 1845 and 845 <= y <= 940:
+            st["scr"] = "notice"
+        elif st["scr"] == "notice":
+            st["scr"] = "lobby"
+
+    insuff_boxes = [
+        TextBox("通知", "通知", 0.99, 910, 220, 100, 46),
+        TextBox("启动石不足，无法开始制造", "启动石不足，无法开始制造", 0.99, 760, 480, 400, 46),
+        TextBox("确认", "确认", 0.99, 910, 750, 100, 48),
+    ]
+    set_ocr_backend(lambda img: insuff_boxes if tuple(img[0, 0]) == (9, 8, 7) else [])
+    try:
+        clear_ocr_cache()
+        nav = Navigator(
+            adb=ScriptedMockAdb(c_screen, on_tap=c_tap),  # type: ignore[arg-type]
+            config=_fast_config(),
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: st["logs"].append(msg),
+            debug_unknown_dir=tmp_path,
+        )
+        crafting.run_crafting(nav)
+        assert st["scr"] == "lobby"
+        assert any("材料不足" in m for m in st["logs"])
+        assert not any("快速制造已开始" in m for m in st["logs"])
+    finally:
+        set_ocr_backend(None)
+
+
+def test_normal_sweep_uses_count_and_max(tmp_path: Path) -> None:
+    from src.tasks import normal_sweep
+
+    rng = np.random.default_rng(77)
+    lobby_img = make_mock_screen("lobby")
+
+    def make_modal(checked: bool, swept: bool) -> np.ndarray:
+        img = _blank_screen(seed=55)
+        _paste_template(img, "modal_quick_sweep", 815, 115)
+        _paste_template(img, "modal_close_x", 1668, 188)
+        img[420:500, 90:450] = rng.integers(60, 210, size=(80, 360, 3), dtype=np.uint8)
+        if checked:
+            _fill_rect(img, (1750, 438, 55, 44), BLUE_BGR)
+        else:
+            _fill_rect(img, (1750, 438, 55, 44), (240, 240, 240))
+            cv2.rectangle(img, (1755, 443), (1800, 477), (70, 70, 70), 3)
+        _fill_rect(img, (1750, 561, 55, 44), (74, 74, 74))
+        _fill_rect(img, (1750, 684, 55, 44), (74, 74, 74))
+        _fill_rect(img, (1490, 855, 360, 90), YELLOW_BGR if (checked and not swept) else GRAY_BGR)
+        return img
+
+    st = {"scr": "hard_sweep_modal", "checked": False, "swept": False, "plus_taps": 0}
+
+    def ns_tap(x: int, y: int) -> None:
+        if st["scr"] == "hard_sweep_modal":
+            if 1750 <= x <= 1805 and 435 <= y <= 485:
+                st["checked"] = True
+            elif 1090 <= x <= 1145 and 860 <= y <= 915:
+                st["plus_taps"] += 1
+            elif 1490 <= x <= 1850 and 855 <= y <= 945 and st["checked"]:
+                st["scr"] = "sweep_done"
+            elif x > 1650 and y < 250:
+                st["scr"] = "lobby"
+        elif st["scr"] == "sweep_done":
+            st["swept"] = True
+            st["scr"] = "hard_sweep_modal"
+
+    cfg = _fast_config()
+    cfg.normal_sweep.preset_tabs = [1]
+    cfg.normal_sweep.use_max = False
+    cfg.normal_sweep.count = 3
+    nav = Navigator(
+        adb=ScriptedMockAdb(
+            lambda: make_modal(st["checked"], st["swept"]) if st["scr"] == "hard_sweep_modal" else (make_mock_screen("popup_sweep_done") if st["scr"] == "sweep_done" else lobby_img),  # type: ignore[arg-type]
+            on_tap=ns_tap,
+        ),
+        config=cfg,
+        stop_event=threading.Event(),
+        log=lambda lvl, msg: None,
+        debug_unknown_dir=tmp_path,
+    )
+    normal_sweep.run_normal_sweep(nav)
+    assert st["swept"] is True
+    assert st["plus_taps"] == 2
+    assert st["scr"] == "lobby"
+
+
+def test_momotalk_and_story_fsm_flows_including_combat_skip(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import momotalk, story
+
+    # Distinct solid-color frames keyed by BGR[0,0]
+    def frame_tag(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_momo_reply = frame_tag(1)
+    f_momo_story_btn = frame_tag(2)
+    f_story_play = frame_tag(3)
+    f_story_skip = frame_tag(4)
+    f_momo_empty = frame_tag(5)
+    f_momo_flash = frame_tag(6)
+    f_momo_reward = frame_tag(7)
+    f_momo_old_story_and_reply = frame_tag(8)
+    f_lobby = make_mock_screen("lobby")
+
+    ocr_map = {
+        1: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+            TextBox("|回复", "|回复", 0.99, 1170, 640, 86, 46),
+            TextBox("进入花子的好感故事", "进入花子的好感故事", 0.99, 1296, 360, 272, 38),
+        ],
+        2: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+            TextBox("进入好感故事", "进入好感故事", 0.99, 1260, 810, 250, 60),
+        ],
+        3: [
+            TextBox("自动", "自动", 0.99, 1580, 35, 80, 45),
+            TextBox("菜单", "菜单", 0.99, 1765, 35, 80, 45),
+        ],
+        4: [
+            TextBox("概要", "概要", 0.99, 910, 185, 100, 45),
+            TextBox("是否跳过该故事?", "是否跳过该故事?", 0.99, 820, 640, 280, 45),
+            TextBox("取消", "取消", 0.99, 720, 760, 96, 46),
+            TextBox("确认", "确认", 0.99, 1100, 760, 96, 46),
+        ],
+        5: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(0)", "未读信息(0)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+        ],
+        6: [
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 344, 244, 212, 44),
+            TextBox("好感故事奖励", "好感故事奖励", 0.99, 1278, 606, 195, 40),
+        ],
+        7: [
+            TextBox("获得奖励!", "获得奖励!", 0.99, 870, 215, 180, 50),
+            TextBox("青辉石", "青辉石", 0.99, 900, 400, 120, 44),
+            TextBox("点击继续", "点击继续", 0.99, 880, 925, 160, 44),
+        ],
+        8: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(1)", "未读信息(1)", 0.99, 360, 240, 200, 40),
+            TextBox("未读", "未读", 0.99, 710, 240, 100, 40),
+            TextBox("进入花子的好感故事", "进入花子的好感故事", 0.99, 1296, 861, 272, 38),
+        ],
+    }
+
+    mst = {"scr": "reply", "menu": False, "reward_dismissed": False, "momo_logs": []}
+
+    def m_screen() -> np.ndarray:
+        return {
+            "reply": f_momo_reply,
+            "pink_btn": f_momo_old_story_and_reply,
+            "story_btn": f_momo_story_btn,
+            "play": f_story_play,
+            "skip": f_story_skip,
+            "flash": f_momo_flash,
+            "reward": f_momo_reward,
+            "empty": f_momo_empty,
+            "lobby": f_lobby,
+        }[mst["scr"]].copy()
+
+    def m_tap(x: int, y: int) -> None:
+        if mst["scr"] == "reply":
+            # MUST tap '|回复' option (y >= 680), NOT the older pink story button above (y ~ 379)
+            assert y >= 680, f"Expected reply tap below header, got ({x},{y})"
+            mst["scr"] = "pink_btn"
+        elif mst["scr"] == "pink_btn":
+            assert 830 <= y <= 920
+            mst["scr"] = "story_btn"
+        elif mst["scr"] == "story_btn" and 1200 <= x <= 1600:
+            mst["scr"] = "play"
+        elif mst["scr"] == "play":
+            if not mst["menu"] and y < 100:
+                mst["menu"] = True
+            elif mst["menu"] and y >= 130:
+                mst["scr"] = "skip"
+        elif mst["scr"] == "skip" and x >= 1000:
+            mst["scr"] = "flash"
+        elif mst["scr"] == "reward":
+            mst["reward_dismissed"] = True
+            mst["scr"] = "empty"
+        elif mst["scr"] == "empty" and x >= 1640 and y < 220:
+            mst["scr"] = "lobby"
+
+    # Advance golden flash -> reward popup automatically after first wait
+    flash_reads = {"n": 0}
+    orig_m_screen = m_screen
+
+    def m_screen_with_flash() -> np.ndarray:
+        if mst["scr"] == "flash":
+            flash_reads["n"] += 1
+            if flash_reads["n"] >= 2:
+                mst["scr"] = "reward"
+        return orig_m_screen()
+
+    # Put a red unread badge on row 1 for active chat frames
+    for fr in (f_momo_reply, f_momo_old_story_and_reply, f_momo_story_btn, f_momo_flash):
+        _fill_rect(fr, (940, 345, 62, 62), (0, 60, 255))
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        cfg_m = _fast_config()
+        cfg_m.momotalk.max_chats = 1
+        cfg_m.momotalk.skip_story = True
+        nav_m = Navigator(
+            adb=ScriptedMockAdb(m_screen_with_flash, on_tap=m_tap),  # type: ignore[arg-type]
+            config=cfg_m,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: mst["momo_logs"].append(msg),
+            debug_unknown_dir=tmp_path,
+        )
+        momotalk.run_momotalk(nav_m, timeout=20.0, max_steps=40)
+        assert mst["reward_dismissed"] is True
+        assert mst["scr"] == "lobby"
+        assert any("跳过好感故事 1 篇" in m for m in mst["momo_logs"])
+
+        # Story combat stage guard: '新' + '入场' + '战斗' must tap Back (85, 58), NOT enter combat!
+        f_hub = frame_tag(10)
+        f_ep_combat = frame_tag(11)
+        f_mini_done = frame_tag(12)
+        ocr_map.update(
+            {
+                10: [
+                    TextBox("故事", "故事", 0.99, 150, 20, 100, 40),
+                    TextBox("小故事", "小故事", 0.99, 1130, 550, 120, 50),
+                    TextBox("社团故事", "社团故事", 0.99, 1540, 550, 140, 50),
+                ],
+                11: [
+                    TextBox("选择剧情", "选择剧情", 0.99, 160, 20, 160, 40),
+                    TextBox("新", "新", 0.99, 1020, 460, 45, 40),
+                    TextBox("战斗", "战斗", 0.99, 1640, 440, 80, 38),
+                    TextBox("入场", "入场", 0.99, 1625, 490, 96, 56),
+                ],
+                12: [
+                    TextBox("小故事", "小故事", 0.99, 160, 20, 140, 40),
+                ],
+            }
+        )
+        sst = {"scr": "hub", "logs": [], "combat_entered": False}
+
+        def s_screen() -> np.ndarray:
+            return {"hub": f_hub, "ep": f_ep_combat, "mini": f_mini_done, "lobby": f_lobby}[sst["scr"]].copy()
+
+        def s_tap(x: int, y: int) -> None:
+            if sst["scr"] == "hub":
+                sst["scr"] = "ep"
+            elif sst["scr"] == "ep":
+                if x >= 1500:
+                    sst["combat_entered"] = True
+                elif x < 150 and y < 100:
+                    sst["scr"] = "lobby"
+
+        cfg_s = _fast_config()
+        cfg_s.story.include_mini = True
+        cfg_s.story.include_group = False
+        cfg_s.story.include_main = False
+        nav_s = Navigator(
+            adb=ScriptedMockAdb(s_screen, on_tap=s_tap),  # type: ignore[arg-type]
+            config=cfg_s,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: sst["logs"].append(msg),
+            debug_unknown_dir=tmp_path,
+        )
+        # Note: hub -> ep (combat detected -> back -> lobby)
+        # Override back tap target so we verify TaskStateMachine stops cleanly once hub finishes
+        try:
+            story.run_story(nav_s, timeout=5.0, max_steps=10)
+        except TaskTimeoutError:
+            pass
+        assert not sst["combat_entered"]
+        assert any("战斗关卡" in m for m in sst["logs"])
+    finally:
+        set_ocr_backend(None)
