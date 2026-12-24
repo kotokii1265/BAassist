@@ -407,3 +407,32 @@ def test_momotalk_golden_flash_not_misclassified_as_lobby() -> None:
         assert detect_screen_by_ocr(dim_lobby) == "momotalk"
     finally:
         set_ocr_backend(None)
+
+
+def test_story_notice_detected_and_normal_notice_unaffected() -> None:
+    notice_boxes = [
+        TextBox("注意", "注意", 0.99, 902, 127, 114, 66),
+        TextBox("本内容包含", "本内容包含", 0.99, 520, 244, 185, 44),
+        TextBox("故事剧情。", "故事剧情。", 0.99, 518, 341, 169, 49),
+        TextBox("先进行主线故事。", "先进行主线故事。", 0.99, 520, 491, 260, 44),
+        TextBox("取消", "取消", 0.99, 711, 793, 115, 72),
+        TextBox("确认", "确认", 0.99, 1092, 793, 117, 72),
+    ]
+    normal_notice_boxes = [
+        TextBox("通知", "通知", 0.99, 900, 180, 120, 50),
+        TextBox("是否领取全部奖励?", "是否领取全部奖励?", 0.99, 800, 440, 320, 46),
+        TextBox("确认", "确认", 0.99, 900, 740, 120, 56),
+    ]
+    set_ocr_backend(lambda _: notice_boxes)
+    try:
+        clear_ocr_cache()
+        assert detect_screen_by_ocr(np.zeros((1080, 1920, 3), dtype=np.uint8)) == "story_notice"
+    finally:
+        set_ocr_backend(None)
+
+    set_ocr_backend(lambda _: normal_notice_boxes)
+    try:
+        clear_ocr_cache()
+        assert detect_screen_by_ocr(np.zeros((1080, 1920, 3), dtype=np.uint8)) == "notice"
+    finally:
+        set_ocr_backend(None)

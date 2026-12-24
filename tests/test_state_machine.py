@@ -1352,3 +1352,392 @@ def test_momotalk_no_right_swipes_after_finish_and_scrolls_left_list(tmp_path: P
         assert [(600, 820, 600, 360)] == adb.swipes
     finally:
         set_ocr_backend(None)
+
+
+def test_story_grid_template_badge_and_pagination_without_ocr_new(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import story
+
+    def tagged(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 240, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_hub = tagged(41)
+    _paste_template(f_hub, "btn_settings", 1716, 16)
+    f_mini_p1 = tagged(42)
+    f_mini_p2 = tagged(43)
+    f_mini_p2_done = tagged(44)
+    f_ep = tagged(45)
+    f_play = tagged(46)
+    f_skip = tagged(47)
+    f_reward = tagged(48)
+    f_lobby = make_mock_screen("lobby")
+
+    # Right chevron '>' on page 1 only (dark-blue pixels inside [500:580, 1845:1900])
+    _fill_rect(f_mini_p1, (1855, 515, 25, 50), (140, 100, 60))
+    # Paste real badge_story_new.png at canonical slot (0,1) on page 2 ONLY (OCR returns NO '新'!)
+    _paste_template(f_mini_p2, "badge_story_new", 1014, 224)
+
+    ocr_map = {
+        41: [
+            TextBox("故事", "故事", 0.99, 150, 20, 100, 40),
+            TextBox("小故事", "小故事", 0.99, 1130, 550, 120, 50),
+            TextBox("社团故事", "社团故事", 0.99, 1540, 550, 140, 50),
+        ],
+        42: [
+            TextBox("小故事", "小故事", 0.99, 154, 5, 137, 56),
+            TextBox("已读条目", "已读条目", 0.99, 534, 255, 220, 40),
+        ],
+        43: [
+            TextBox("小故事", "小故事", 0.99, 154, 5, 137, 56),
+            TextBox("海兰德运行日志", "海兰德运行日志", 0.99, 1396, 252, 268, 47),
+        ],
+        44: [
+            TextBox("小故事", "小故事", 0.99, 154, 5, 137, 56),
+            TextBox("海兰德运行日志", "海兰德运行日志", 0.99, 1396, 252, 268, 47),
+        ],
+        45: [
+            TextBox("选择剧情", "选择剧情", 0.99, 148, 3, 185, 60),
+            TextBox("新", "新", 0.99, 1024, 442, 40, 38),
+            TextBox("入场", "入场", 0.99, 1624, 489, 98, 63),
+        ],
+        46: [
+            TextBox("自动", "自动", 0.99, 1580, 35, 80, 45),
+            TextBox("菜单", "菜单", 0.99, 1765, 35, 80, 45),
+        ],
+        47: [
+            TextBox("概要", "概要", 0.99, 910, 185, 100, 45),
+            TextBox("是否跳过该故事?", "是否跳过该故事?", 0.99, 820, 640, 280, 45),
+            TextBox("取消", "取消", 0.99, 720, 760, 96, 46),
+            TextBox("确认", "确认", 0.99, 1100, 760, 96, 46),
+        ],
+        48: [
+            TextBox("获得奖励!", "获得奖励!", 0.99, 870, 215, 180, 50),
+        ],
+    }
+
+    st = {"scr": "mini_p1", "menu": False, "cleared": False, "page_turns": 0, "entered_p2": False}
+
+    def on_tap(x: int, y: int) -> None:
+        if st["scr"] == "mini_p1":
+            if x >= 1840:
+                st["page_turns"] += 1
+                st["scr"] = "mini_p2"
+        elif st["scr"] == "mini_p2":
+            if 1150 <= x <= 1650 and 220 <= y <= 410:
+                st["entered_p2"] = True
+                st["scr"] = "ep"
+            elif x < 150 and y < 100:
+                st["scr"] = "hub"
+        elif st["scr"] == "mini_p2_done":
+            if x < 150 and y < 100:
+                st["scr"] = "hub"
+        elif st["scr"] == "ep":
+            if x >= 1500:
+                st["scr"] = "play"
+        elif st["scr"] == "play":
+            if not st["menu"] and y < 100:
+                st["menu"] = True
+            elif st["menu"] and y >= 130:
+                st["menu"] = False
+                st["scr"] = "skip"
+        elif st["scr"] == "skip" and x >= 1000:
+            st["cleared"] = True
+            st["scr"] = "reward"
+        elif st["scr"] == "reward":
+            st["scr"] = "mini_p2_done"
+        elif st["scr"] == "hub" and x >= 1640 and y < 220:
+            st["scr"] = "lobby"
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        cfg = _fast_config()
+        cfg.story.include_mini = True
+        cfg.story.include_group = False
+        cfg.story.include_main = False
+        cfg.story.max_episodes = 5
+        nav = Navigator(
+            adb=ScriptedMockAdb(
+                lambda: {
+                    "hub": f_hub,
+                    "mini_p1": f_mini_p1,
+                    "mini_p2": f_mini_p2,
+                    "mini_p2_done": f_mini_p2_done,
+                    "ep": f_ep,
+                    "play": f_play,
+                    "skip": f_skip,
+                    "reward": f_reward,
+                    "lobby": f_lobby,
+                }[st["scr"]].copy(),
+                on_tap=on_tap,
+            ),  # type: ignore[arg-type]
+            config=cfg,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        story.run_story(nav, timeout=20.0, max_steps=60)
+        assert st["page_turns"] == 1
+        assert st["entered_p2"] is True
+        assert st["cleared"] is True
+        assert st["scr"] == "lobby"
+    finally:
+        set_ocr_backend(None)
+
+
+def test_story_episodes_unlock_wait_slanted_new_and_multi_clear(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import story
+
+    def tagged(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 240, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_ep_anim = tagged(51)
+    f_ep_slanted = tagged(52)
+    f_ep_combat = tagged(53)
+    f_mini_done = tagged(57)
+    _paste_template(f_mini_done, "btn_settings", 1716, 16)
+    f_hub_done = tagged(58)
+    _paste_template(f_hub_done, "btn_settings", 1716, 16)
+    f_play = tagged(54)
+    f_skip = tagged(55)
+    f_reward = tagged(56)
+    f_lobby = make_mock_screen("lobby")
+
+    ocr_map = {
+        57: [TextBox("小故事", "小故事", 0.99, 154, 5, 137, 56)],
+        58: [
+            TextBox("故事", "故事", 0.99, 150, 20, 100, 40),
+            TextBox("小故事", "小故事", 0.99, 1130, 550, 120, 50),
+            TextBox("社团故事", "社团故事", 0.99, 1540, 550, 140, 50),
+        ],
+        51: [
+            TextBox("选择剧情", "选择剧情", 0.99, 148, 3, 185, 60),
+            TextBox("???", "???", 0.99, 1130, 354, 67, 51),
+        ],
+        52: [
+            TextBox("选择剧情", "选择剧情", 0.99, 148, 3, 185, 60),
+            # Slanted lower row: x=820 (< old ROI 960!)
+            TextBox("新", "新", 0.99, 820, 660, 40, 38),
+            TextBox("入场", "入场", 0.99, 1520, 710, 96, 56),
+        ],
+        53: [
+            TextBox("选择剧情", "选择剧情", 0.99, 148, 3, 185, 60),
+            TextBox("新", "新", 0.99, 950, 450, 40, 38),
+            TextBox("战斗", "战斗", 0.99, 1640, 430, 80, 38),
+            TextBox("入场", "入场", 0.99, 1620, 490, 96, 56),
+        ],
+        54: [
+            TextBox("自动", "自动", 0.99, 1580, 35, 80, 45),
+            TextBox("菜单", "菜单", 0.99, 1765, 35, 80, 45),
+        ],
+        55: [
+            TextBox("概要", "概要", 0.99, 910, 185, 100, 45),
+            TextBox("是否跳过该故事?", "是否跳过该故事?", 0.99, 820, 640, 280, 45),
+            TextBox("取消", "取消", 0.99, 720, 760, 96, 46),
+            TextBox("确认", "确认", 0.99, 1100, 760, 96, 46),
+        ],
+        56: [
+            TextBox("获得奖励!", "获得奖励!", 0.99, 870, 215, 180, 50),
+        ],
+    }
+
+    st = {"scr": "anim", "anim_reads": 0, "cleared": 0, "menu": False, "combat_entered": False}
+
+    def screen_fn() -> np.ndarray:
+        if st["scr"] == "anim":
+            st["anim_reads"] += 1
+            if st["anim_reads"] >= 3:
+                st["scr"] = "slanted"
+        return {
+            "anim": f_ep_anim,
+            "slanted": f_ep_slanted,
+            "combat": f_ep_combat,
+            "mini_done": f_mini_done,
+            "hub_done": f_hub_done,
+            "play": f_play,
+            "skip": f_skip,
+            "reward": f_reward,
+            "lobby": f_lobby,
+        }[st["scr"]].copy()
+
+    def on_tap(x: int, y: int) -> None:
+        if st["scr"] == "slanted" and 1480 <= x <= 1650:
+            st["scr"] = "play"
+        elif st["scr"] == "combat":
+            if x >= 1450:
+                st["combat_entered"] = True
+            elif x < 150 and y < 100:
+                st["scr"] = "mini_done"
+        elif st["scr"] == "mini_done" and x < 150 and y < 100:
+            st["scr"] = "hub_done"
+        elif st["scr"] == "hub_done" and x >= 1640 and y < 220:
+            st["scr"] = "lobby"
+        elif st["scr"] == "play":
+            if not st["menu"] and y < 100:
+                st["menu"] = True
+            elif st["menu"] and y >= 130:
+                st["menu"] = False
+                st["scr"] = "skip"
+        elif st["scr"] == "skip" and x >= 1000:
+            st["cleared"] += 1
+            st["scr"] = "reward"
+        elif st["scr"] == "reward":
+            st["scr"] = "slanted" if st["cleared"] < 2 else "combat"
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        cfg = _fast_config()
+        cfg.story.include_mini = True
+        cfg.story.include_group = False
+        cfg.story.include_main = False
+        cfg.story.max_episodes = 5
+        nav = Navigator(
+            adb=ScriptedMockAdb(screen_fn, on_tap=on_tap),  # type: ignore[arg-type]
+            config=cfg,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        story.run_story(nav, timeout=20.0, max_steps=60)
+        assert st["cleared"] == 2
+        assert st["combat_entered"] is False
+        assert st["scr"] == "lobby"
+    finally:
+        set_ocr_backend(None)
+
+
+def test_story_main_switches_from_final_confirms_notice_and_skips_combat(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import story
+
+    def tagged(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 240, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_hub = tagged(61)
+    _paste_template(f_hub, "btn_settings", 1716, 16)
+    f_final = tagged(62)
+    f_main_v5 = tagged(63)
+    f_main_v6 = tagged(64)
+    f_notice = tagged(65)
+    f_ep_combat = tagged(66)
+    f_main_done = tagged(67)
+    f_lobby = make_mock_screen("lobby")
+
+    # Orange dot on right panel for Vol.6 Ch.1 at (1460, 465)
+    cv2.circle(f_main_v6, (1460, 465), 8, (20, 165, 255), -1)
+    # After Ch.1 combat is skipped, keep the dot on f_main_done so we prove it is NOT re-entered!
+    cv2.circle(f_main_done, (1460, 465), 8, (20, 165, 255), -1)
+
+    ocr_map = {
+        61: [
+            TextBox("故事", "故事", 0.99, 150, 20, 100, 40),
+            TextBox("小故事", "小故事", 0.99, 1130, 550, 120, 50),
+            TextBox("社团故事", "社团故事", 0.99, 1540, 550, 140, 50),
+        ],
+        62: [
+            TextBox("故事", "故事", 0.99, 148, 0, 106, 66),
+            TextBox("前往主线故事", "前往主线故事", 0.99, 126, 129, 195, 44),
+        ],
+        63: [
+            TextBox("故事", "故事", 0.99, 147, 0, 107, 66),
+            TextBox("6.逝水年华的清唱剧篇", "6.逝水年华的清唱剧篇", 0.99, 1482, 374, 402, 45),
+            TextBox("新", "新", 0.99, 267, 560, 39, 40),
+            TextBox("6.逝水年华的清唱剧篇", "6.逝水年华的清唱剧篇", 0.99, 267, 782, 429, 53),
+        ],
+        64: [
+            TextBox("故事", "故事", 0.99, 147, 0, 107, 66),
+            TextBox("6.逝水年华的清唱剧篇", "6.逝水年华的清唱剧篇", 0.99, 1482, 374, 402, 45),
+            TextBox("第1章边境之外的风景", "第1章边境之外的风景", 0.99, 1466, 460, 318, 40),
+        ],
+        65: [
+            TextBox("注意", "注意", 0.99, 902, 127, 114, 66),
+            TextBox("本内容包含", "本内容包含", 0.99, 520, 244, 185, 44),
+            TextBox("故事剧情。", "故事剧情。", 0.99, 518, 341, 169, 49),
+            TextBox("取消", "取消", 0.99, 711, 793, 115, 72),
+            TextBox("确认", "确认", 0.99, 1092, 793, 117, 72),
+        ],
+        66: [
+            TextBox("选择剧情", "选择剧情", 0.99, 148, 3, 185, 60),
+            TextBox("新", "新", 0.99, 950, 450, 40, 38),
+            TextBox("战斗", "战斗", 0.99, 1640, 430, 80, 38),
+            TextBox("入场", "入场", 0.99, 1620, 490, 96, 56),
+        ],
+        67: [
+            TextBox("故事", "故事", 0.99, 147, 0, 107, 66),
+            TextBox("6.逝水年华的清唱剧篇", "6.逝水年华的清唱剧篇", 0.99, 1482, 374, 402, 45),
+            TextBox("第1章边境之外的风景", "第1章边境之外的风景", 0.99, 1466, 460, 318, 40),
+        ],
+    }
+
+    st = {"scr": "final", "notice_confirmed": False, "ch1_enters": 0, "combat_entered": False}
+
+    def on_tap(x: int, y: int) -> None:
+        if st["scr"] == "final" and x < 400 and y < 220:
+            st["scr"] = "v5"
+        elif st["scr"] == "v6" and x >= 1400 and 430 <= y <= 550:
+            st["ch1_enters"] += 1
+            st["scr"] = "notice"
+        elif st["scr"] == "notice" and x >= 1000 and y >= 740:
+            st["notice_confirmed"] = True
+            st["scr"] = "ep_combat"
+        elif st["scr"] == "ep_combat":
+            if x >= 1450:
+                st["combat_entered"] = True
+            elif x < 150 and y < 100:
+                st["scr"] = "done"
+        elif st["scr"] == "done":
+            if x >= 1400 and 430 <= y <= 550:
+                st["ch1_enters"] += 1
+            elif x < 150 and y < 100:
+                st["scr"] = "hub"
+        elif st["scr"] == "hub" and x >= 1640 and y < 220:
+            st["scr"] = "lobby"
+
+    class MainSwipeAdb(ScriptedMockAdb):
+        def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 320) -> None:
+            super().swipe(x1, y1, x2, y2, duration_ms=duration_ms)
+            if st["scr"] == "v5":
+                st["scr"] = "v6"
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        cfg = _fast_config()
+        cfg.story.include_mini = False
+        cfg.story.include_group = False
+        cfg.story.include_main = True
+        cfg.story.max_episodes = 5
+        nav = Navigator(
+            adb=MainSwipeAdb(
+                lambda: {
+                    "hub": f_hub,
+                    "final": f_final,
+                    "v5": f_main_v5,
+                    "v6": f_main_v6,
+                    "notice": f_notice,
+                    "ep_combat": f_ep_combat,
+                    "done": f_main_done,
+                    "lobby": f_lobby,
+                }[st["scr"]].copy(),
+                on_tap=on_tap,
+            ),  # type: ignore[arg-type]
+            config=cfg,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        story.run_story(nav, timeout=20.0, max_steps=60)
+        assert st["notice_confirmed"] is True
+        assert st["ch1_enters"] == 1
+        assert st["combat_entered"] is False
+        assert st["scr"] == "lobby"
+    finally:
+        set_ocr_backend(None)

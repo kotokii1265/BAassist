@@ -106,7 +106,7 @@ def save_image(path: Path, img: np.ndarray) -> None:
     buf.tofile(str(path))
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=128)
 def get_template(name: str, grayscale: bool = False) -> np.ndarray:
     path = TEMPLATES_DIR / f"{name}.png"
     flag = cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
@@ -405,6 +405,7 @@ SCREEN_TO_TASK: Dict[str, str] = {
     "story_group": "story",
     "story_episodes": "story",
     "story_info": "story",
+    "story_notice": "story",
 }
 
 
@@ -502,6 +503,10 @@ def detect_screen_by_ocr(screen: np.ndarray) -> str:
         boxes, ("进入剧情",), roi=(740, 700, 440, 140)
     ):
         return "story_info"
+    if has_any_text(boxes, ("注意",), roi=(760, 100, 400, 120), exact=True) and has_any_text(
+        boxes, ("故事剧情", "先进行主线故事", "本内容包含"), roi=(440, 200, 1040, 420)
+    ):
+        return "story_notice"
     if has_any_text(boxes, ("沙勒新闻",), roi=(120, 90, 320, 130)):
         return "notice"
     modal_roi: ROI = (420, 70, 1080, 240)

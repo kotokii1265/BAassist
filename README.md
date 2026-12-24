@@ -8,7 +8,7 @@
 
 ## 直接下载使用（Windows 64 位）
 
-前往本仓库右侧 **[Releases](../../releases)** 下载最新测试包 `BAassist_win64_test.zip`（解压即用，**无需安装 Python**，已内置 56 张 1080p 模板与 RapidOCR 离线 ONNX 模型；版本变更详见 **[CHANGELOG.md](CHANGELOG.md)**）：
+前往本仓库右侧 **[Releases](../../releases)** 下载最新测试包 `BAassist_win64_test.zip`（解压即用，**无需安装 Python**，已内置 57 张 1080p 模板与 RapidOCR 离线 ONNX 模型；版本变更详见 **[CHANGELOG.md](CHANGELOG.md)**）：
 
 1. 解压压缩包到任意目录（不要直接在压缩包内双击运行）。
 2. 启动 MuMu 模拟器 12 并进入安卓桌面（推荐分辨率 **1920×1080 横屏**，其他 16:9 横屏可自动缩放）。

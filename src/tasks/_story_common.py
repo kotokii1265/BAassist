@@ -20,6 +20,7 @@ _NON_STORY_SCREENS = frozenset(
         "story_group",
         "story_main",
         "story_hub",
+        "story_notice",
     }
 )
 
