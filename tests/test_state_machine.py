@@ -1741,3 +1741,134 @@ def test_story_main_switches_from_final_confirms_notice_and_skips_combat(tmp_pat
         assert st["scr"] == "lobby"
     finally:
         set_ocr_backend(None)
+
+
+def test_momotalk_budget_scaling_and_return_lobby_recovery(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import momotalk, story
+
+    # 1. Budget scaling
+    t300_skip, s300_skip = momotalk._compute_momotalk_budget(300, True)
+    t300_noskip, s300_noskip = momotalk._compute_momotalk_budget(300, False)
+    assert t300_skip == 13800.0 and s300_skip == 9300
+    assert t300_noskip == 6300.0 and s300_noskip == 4800
+    assert momotalk._compute_momotalk_budget(0, True) == (14400.0, 20000)
+    assert momotalk._compute_momotalk_budget(10, True) == (750.0, 600)
+
+    def tagged(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 240, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_momo = tagged(71)
+    f_lobby = make_mock_screen("lobby")
+    ocr_map = {
+        71: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(5)", "未读信息(5)", 0.99, 360, 240, 200, 40),
+        ]
+    }
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+
+        # 2. ensure_lobby() closes momotalk cleanly via (1681, 176)
+        st_e = {"scr": "momo"}
+
+        def on_tap_e(x: int, y: int) -> None:
+            if st_e["scr"] == "momo" and 1640 <= x <= 1720 and 140 <= y <= 215:
+                st_e["scr"] = "lobby"
+
+        adb_e = ScriptedMockAdb(lambda: f_momo if st_e["scr"] == "momo" else f_lobby, on_tap=on_tap_e)
+        nav_e = Navigator(
+            adb=adb_e,  # type: ignore[arg-type]
+            config=_fast_config(),
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        assert nav_e.ensure_lobby(timeout=5.0) is True
+        assert st_e["scr"] == "lobby"
+        assert any(1640 <= x <= 1720 and 140 <= y <= 215 for x, y in adb_e.taps)
+
+        # 3. story.run_story() starting with momotalk open closes it instead of failing
+        st_s = {"scr": "momo"}
+
+        def on_tap_s(x: int, y: int) -> None:
+            if st_s["scr"] == "momo" and 1640 <= x <= 1720 and 140 <= y <= 215:
+                st_s["scr"] = "lobby"
+
+        cfg_s = _fast_config()
+        cfg_s.story.include_mini = False
+        cfg_s.story.include_group = False
+        cfg_s.story.include_main = False
+        adb_s = ScriptedMockAdb(lambda: f_momo if st_s["scr"] == "momo" else f_lobby, on_tap=on_tap_s)
+        nav_s = Navigator(
+            adb=adb_s,  # type: ignore[arg-type]
+            config=cfg_s,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        story.run_story(nav_s, timeout=10.0, max_steps=20)
+        assert st_s["scr"] == "lobby"
+    finally:
+        set_ocr_backend(None)
+
+
+def test_momotalk_wakes_idle_live2d_once(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import momotalk
+
+    def tagged(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_idle = tagged(81)
+    f_lobby = make_mock_screen("lobby")
+    f_momo_empty = tagged(82)
+
+    ocr_map = {
+        81: [],
+        82: [
+            TextBox("桃信", "桃信", 0.99, 280, 160, 100, 40),
+            TextBox("未读信息(0)", "未读信息(0)", 0.99, 360, 240, 200, 40),
+        ],
+    }
+    st = {"scr": "idle"}
+
+    def on_tap(x: int, y: int) -> None:
+        if st["scr"] == "idle" and 900 <= x <= 1020 and 480 <= y <= 600:
+            st["scr"] = "lobby"
+        elif st["scr"] == "lobby":
+            st["scr"] = "momo"
+        elif st["scr"] == "momo" and 1640 <= x <= 1720 and 140 <= y <= 215:
+            st["scr"] = "lobby_done"
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        adb = ScriptedMockAdb(
+            lambda: {
+                "idle": f_idle,
+                "lobby": f_lobby,
+                "momo": f_momo_empty,
+                "lobby_done": f_lobby,
+            }[st["scr"]].copy(),
+            on_tap=on_tap,
+        )
+        cfg = _fast_config()
+        cfg.momotalk.max_chats = 5
+        nav = Navigator(
+            adb=adb,  # type: ignore[arg-type]
+            config=cfg,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        momotalk.run_momotalk(nav, timeout=15.0, max_steps=30)
+        assert st["scr"] == "lobby_done"
+        assert adb.taps[0] == (960, 540)
+    finally:
+        set_ocr_backend(None)

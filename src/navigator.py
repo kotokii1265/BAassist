@@ -25,6 +25,7 @@ from .vision import (
     MatchResult,
     ROI,
     detect_current_screen,
+    find_modal_close_x,
     has_subscreen_topbar,
     is_lobby,
     match_template,
@@ -166,6 +167,14 @@ class Navigator:
             self.tap(960, 860, wait_after=0.8)
             return step_continue()
 
+        if cur_screen == "momotalk":
+            self.tap(1681, 176, wait_after=0.8)
+            return step_continue()
+
+        if cur_screen == "story_notice":
+            self.tap(768, 829, wait_after=0.8)
+            return step_continue()
+
         if has_subscreen_topbar(screen):
             home_attempts = int(state.get("home_attempts", 0))
             if home_attempts < 2:
@@ -174,6 +183,11 @@ class Navigator:
             else:
                 state["home_attempts"] = 0
                 self.tap(85, 58, wait_after=1.0, jitter=1)
+            return step_continue()
+
+        close_x = find_modal_close_x(screen, threshold=0.78)
+        if close_x.found:
+            self.tap(close_x.cx, close_x.cy, wait_after=0.8)
             return step_continue()
 
         return step_unexpected(f"返回大厅时遇到未知界面: {cur_screen}")

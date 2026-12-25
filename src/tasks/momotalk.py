@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -54,7 +54,9 @@ def _find_unread_badge_ys(screen: np.ndarray) -> List[int]:
     for c in cnts:
         _x, y, w, h = cv2.boundingRect(c)
         if w >= 24 and h >= 24 and cv2.contourArea(c) >= 400:
-            ys.append(315 + y + h // 2)
+            cy = 315 + y + h // 2
+            if 335 <= cy <= 895:
+                ys.append(cy)
     ys.sort()
     return ys
 
@@ -111,13 +113,31 @@ def _reset_chat_tracking(ctx: FSMContext, *, reset_reply_scroll: bool = True) ->
         ctx.data["reply_scrolled"] = False
 
 
-def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -> None:
+def _compute_momotalk_budget(max_chats: int, skip_story: bool) -> Tuple[float, int]:
+    """Scale timeout and step budget with max_chats so large runs do not abort early."""
+    if max_chats <= 0:
+        return 14400.0, 20000
+    per_sec = 45.0 if skip_story else 20.0
+    per_step = 30 if skip_story else 15
+    return max(600.0, 300.0 + max_chats * per_sec), max(500, 300 + max_chats * per_step)
+
+
+def run_momotalk(
+    nav: Navigator,
+    timeout: Optional[float] = None,
+    max_steps: Optional[int] = None,
+) -> None:
     cfg = nav.config.momotalk
     max_chats = max(0, int(cfg.max_chats))
+    default_timeout, default_max_steps = _compute_momotalk_budget(max_chats, bool(cfg.skip_story))
+    if timeout is None:
+        timeout = default_timeout
+    if max_steps is None:
+        max_steps = default_max_steps
 
     def passthrough(ctx: FSMContext) -> Set[str]:
         if ctx.data.get("momo_done"):
-            return set()
+            return {"momotalk"}
         return {"momotalk", "story_play", "story_skip_confirm"}
 
     def _on_story_skipped(ctx: FSMContext) -> None:
@@ -149,7 +169,7 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
             ctx.data["left_scroll_stalls"] = 0
             ctx.data["story_counted_for_current"] = False
             _reset_chat_tracking(ctx)
-            nav.tap(600, target_y, wait_after=1.2)
+            nav.tap(600, min(885, max(350, target_y)), wait_after=1.2)
             return step_continue()
 
         # No unread badge visible below current row -> scroll the left unread list down
@@ -369,6 +389,12 @@ def run_momotalk(nav: Navigator, timeout: float = 600.0, max_steps: int = 500) -
         if cur_screen != "unknown":
             ctx.phase = "return_lobby_first"
             return nav.return_lobby_step(screen, cur_screen, ctx.data)
+
+        if ctx.phase in ("", "init") and not ctx.data.get("woke_idle"):
+            ctx.data["woke_idle"] = True
+            nav.log("INFO", "当前画面可能为大厅待机动画，轻触屏幕唤醒 HUD")
+            nav.tap(960, 540, wait_after=1.2)
+            return step_continue()
 
         return step_unexpected(f"桃信清理未检测到预期界面 (当前={cur_screen}, 阶段={ctx.phase})")
 

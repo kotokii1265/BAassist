@@ -1,5 +1,27 @@
 # 更新日志 (CHANGELOG)
 
+## v0.2.4-test（2026-12-25）
+
+### 问题修复与稳定性优化
+- **修复大批量清理桃信/剧情固定 `600s` 超时中断问题**（`src/tasks/momotalk.py`、`src/tasks/story.py`）：
+  - 新增 `_compute_momotalk_budget()`，未显式传参时按 `max_chats` 与 `skip_story` 自动扩容超时与步数预算（如 `max_chats=300, skip_story=True` → `13800s / 9300 步`；`0` 不限 → `14400s / 20000 步`）。
+  - `run_story()` 同步调整动态默认预算（`max_episodes=0` → `14400s / 20000 步`；`>0` 按 `35s/话, 30 步/话` 扩容）。
+- **修复从桃信/浮窗返回大厅失败导致的连锁报错**（`src/navigator.py`）：
+  - `return_lobby_step()` 补齐 `momotalk`（点关闭 `×` `(1681, 176)`）、`story_notice`（点取消 `(768, 829)`）及通用浮窗关闭按钮（`find_modal_close_x`）处理，避免无顶栏浮窗触发 `返回大厅时遇到未知界面`。
+- **桃信细节加固**（`src/tasks/momotalk.py`）：
+  - `momo_done` 期间保留 `momotalk` 在 `passthrough` 中，避免聊天记录里的「青辉石 / 购买」等关键词在关闭过渡帧误触发全局高危拦截。
+  - 过滤左侧未读列表上下边缘截断红标（限定 `335 <= cy <= 895`），点击坐标夹紧在 `350..885`。
+  - 启动处于大厅待机动画（`unknown`、`ctx.phase in ("", "init")`）时自动轻触 `(960, 540)` 唤醒一次 HUD。
+
+### 验证与测试
+- 离线回归：`compileall` 通过、`tools/test_fsm_offline.py` `5/5` 通过、`pytest` **`109 passed`**（新增预算扩容、浮窗恢复、待机动画唤醒回归测试）。
+- MuMu 12（`127.0.0.1:16416`）**50 轮实机压测**：
+  - `run_momotalk(max_chats=50, skip_story=True)` 全程耗时 `2116.1s`（约 35.3 分钟），**0 报错 / 0 未知画面 / 0 卡顿**；
+  - 共推进 **50 段**、跳过好感故事 **37 篇** 并逐一领取奖励，青辉石 **`6,202 → 9,022`（+2,820）**，干净返回大厅。
+  - 额外实机验证桃信打开态调用 `nav.ensure_lobby()` 返回 `True` 并干净回到大厅。
+
+---
+
 ## v0.2.3-test（2026-12-25）
 
 ### 优化与修复

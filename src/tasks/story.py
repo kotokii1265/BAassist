@@ -243,9 +243,9 @@ def run_story(
     cfg = nav.config.story
     max_episodes = max(0, int(cfg.max_episodes))
     if timeout is None:
-        timeout = max(600.0, 300.0 + max_episodes * 25.0)
+        timeout = 14400.0 if max_episodes == 0 else max(600.0, 300.0 + max_episodes * 35.0)
     if max_steps is None:
-        max_steps = max(500, 300 + max_episodes * 25)
+        max_steps = 20000 if max_episodes == 0 else max(500, 300 + max_episodes * 30)
 
     category_queue: List[str] = []
     if cfg.include_mini:
