@@ -257,7 +257,7 @@ def run_story(
 
     def passthrough(ctx: FSMContext) -> Set[str]:
         if ctx.data.get("story_done"):
-            return set()
+            return {"story_info", "story_notice"}
         return {"story_info", "story_notice", "story_play", "story_skip_confirm"}
 
     def _on_story_skipped(ctx: FSMContext) -> None:
@@ -502,6 +502,8 @@ def run_story(
                 boxes, ("新",), roi=(80, 200, 1220, 440), exact=True, min_score=0.45
             )
             for nb in sorted(new_vols, key=lambda b: (b.cx, b.cy)):
+                if (nb.cy > 450 and nb.cx > 1160) or (nb.cy <= 450 and nb.cx > 1260):
+                    continue
                 title = _volume_title_below(boxes, nb)
                 vol_key = title or f"vol_{nb.cx // 120}_{nb.cy // 200}"
                 if _vol_keys_match(vol_key, vol_header):
@@ -510,9 +512,14 @@ def run_story(
                 if vol_key in visited_vols:
                     continue
                 if "序章" in vol_key:
-                    if "序章" in skipped_chapters:
+                    if any("序章" in k for k in skipped_chapters):
                         visited_vols.add(vol_key)
                         continue
+                    taps = int(vol_tap_counts.get(vol_key, 0))
+                    if taps >= 2:
+                        visited_vols.add(vol_key)
+                        continue
+                    vol_tap_counts[vol_key] = taps + 1
                     ctx.data["current_chapter_key"] = "序章"
                     _reset_ep_state(ctx)
                     tx = min(1180, nb.cx + 180)
@@ -628,6 +635,12 @@ def run_story(
         if cur_screen != "unknown":
             ctx.phase = "return_lobby_first"
             return nav.return_lobby_step(screen, cur_screen, ctx.data)
+
+        if ctx.phase in ("", "init") and not ctx.data.get("woke_idle"):
+            ctx.data["woke_idle"] = True
+            nav.log("INFO", "当前画面可能为大厅待机动画，轻触屏幕唤醒 HUD")
+            nav.tap(960, 540, wait_after=1.2)
+            return step_continue()
 
         return step_unexpected(f"剧情清理未检测到预期界面 (当前={cur_screen}, 阶段={ctx.phase})")
 

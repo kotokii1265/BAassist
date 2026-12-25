@@ -1872,3 +1872,71 @@ def test_momotalk_wakes_idle_live2d_once(tmp_path: Path) -> None:
         assert adb.taps[0] == (960, 540)
     finally:
         set_ocr_backend(None)
+
+
+def test_story_wakes_idle_live2d_once(tmp_path: Path) -> None:
+    from src.ocr import TextBox, clear_ocr_cache, set_ocr_backend
+    from src.tasks import story
+
+    def tagged(tag: int) -> np.ndarray:
+        img = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        img[0, 0] = (tag, tag, 255)
+        return img
+
+    f_idle = tagged(85)
+    f_lobby = make_mock_screen("lobby")
+    f_hub = tagged(86)
+    _paste_template(f_hub, "btn_settings", 1716, 16)
+    f_mini_empty = tagged(87)
+    ocr_map = {
+        85: [],
+        86: [
+            TextBox("故事", "故事", 0.99, 150, 20, 100, 40),
+            TextBox("小故事", "小故事", 0.99, 1130, 550, 120, 50),
+            TextBox("社团故事", "社团故事", 0.99, 1540, 550, 140, 50),
+        ],
+        87: [TextBox("小故事", "小故事", 0.99, 154, 5, 137, 56)],
+    }
+    st = {"scr": "idle"}
+
+    def on_tap(x: int, y: int) -> None:
+        if st["scr"] == "idle" and 900 <= x <= 1020 and 480 <= y <= 600:
+            st["scr"] = "lobby"
+        elif st["scr"] == "lobby":
+            st["scr"] = "hub"
+        elif st["scr"] == "hub" and x >= 1640 and y < 220:
+            st["scr"] = "lobby_done"
+        elif st["scr"] == "hub":
+            st["scr"] = "mini"
+        elif st["scr"] == "mini" and x < 150 and y < 100:
+            st["scr"] = "hub"
+
+    set_ocr_backend(lambda img: ocr_map.get(int(img[0, 0, 0]), []) if img[0, 0, 2] == 255 else [])
+    try:
+        clear_ocr_cache()
+        adb = ScriptedMockAdb(
+            lambda: {
+                "idle": f_idle,
+                "lobby": f_lobby,
+                "hub": f_hub,
+                "mini": f_mini_empty,
+                "lobby_done": f_lobby,
+            }[st["scr"]].copy(),
+            on_tap=on_tap,
+        )
+        cfg = _fast_config()
+        cfg.story.include_mini = True
+        cfg.story.include_group = False
+        cfg.story.include_main = False
+        nav = Navigator(
+            adb=adb,  # type: ignore[arg-type]
+            config=cfg,
+            stop_event=threading.Event(),
+            log=lambda lvl, msg: None,
+            debug_unknown_dir=tmp_path,
+        )
+        story.run_story(nav, timeout=10.0, max_steps=20)
+        assert st["scr"] == "lobby_done"
+        assert adb.taps[0] == (960, 540)
+    finally:
+        set_ocr_backend(None)
