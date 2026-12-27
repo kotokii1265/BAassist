@@ -5,6 +5,7 @@
 
 # Local config & runtime captures (may contain account screenshots or local paths)
 config.json
+materials/
 debug_unknown/
 logs/
 

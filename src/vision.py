@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -358,8 +359,11 @@ def find_skip_button(screen: np.ndarray, threshold: float = 0.82) -> MatchResult
 
 
 def is_stage_info_open(screen: np.ndarray, threshold: float = 0.78) -> bool:
-    """Return True when the stage info ('任务信息') modal is open."""
-    return match_template(screen, "modal_stage_info", roi=(790, 150, 340, 110), threshold=threshold).found
+    """Return True when the stage info ('任务信息') modal is open.
+
+    Normal-stage '任务信息' header sits higher (y~119) than Bounty/Scrimmage/Commission (y~175).
+    """
+    return match_template(screen, "modal_stage_info", roi=(790, 105, 340, 165), threshold=threshold).found
 
 
 def has_subscreen_topbar(screen: np.ndarray) -> bool:
@@ -444,6 +448,148 @@ def detect_hard_sweep_unchecked_rows(screen: np.ndarray) -> List[int]:
         if outer_std >= 6.0:
             unchecked_ys.append(y)
     return unchecked_ys
+
+
+def _detect_quick_sweep_row_difficulty(screen: np.ndarray, row_y: int) -> str:
+    """Detect row difficulty badge color inside '一键快速战斗': 'normal', 'hard', or 'unknown'."""
+    sh, sw = screen.shape[:2]
+    y1, y2 = row_y + 10, row_y + 42
+    x1, x2 = 260, 390
+    if y1 < 0 or y2 > sh or x2 > sw:
+        return "unknown"
+    badge = screen[y1:y2, x1:x2]
+    if badge.size == 0:
+        return "unknown"
+    hsv = cv2.cvtColor(badge, cv2.COLOR_BGR2HSV)
+    red_px = int(
+        cv2.countNonZero(cv2.inRange(hsv, (0, 90, 90), (18, 255, 255)))
+        + cv2.countNonZero(cv2.inRange(hsv, (162, 90, 90), (180, 255, 255)))
+    )
+    navy_px = int(cv2.countNonZero(cv2.inRange(hsv, (95, 60, 40), (130, 255, 190))))
+    if red_px >= 120 and red_px > navy_px:
+        return "hard"
+    if navy_px >= 120 and navy_px > red_px:
+        return "normal"
+    return "unknown"
+
+
+def detect_quick_sweep_available_rows(
+    screen: np.ndarray,
+    difficulty: str = "any",
+) -> List[Tuple[int, bool]]:
+    """Return list of (row_y, is_checked) for all unlocked/available rows in '一键快速战斗'.
+
+    When difficulty is 'normal' or 'hard', rows whose badge explicitly shows the opposite
+    difficulty are filtered out (unstyled/unknown rows remain eligible for synthetic tests).
+    """
+    diff_filter = (difficulty or "any").strip().lower()
+    rows: List[Tuple[int, bool]] = []
+    for y in HARD_SWEEP_ROW_YS:
+        left_crop = screen[y - 40 : y + 40, 90:450]
+        inner_crop = screen[y - 18 : y + 18, 1756:1798]
+        if left_crop.size == 0 or inner_crop.size == 0:
+            continue
+        if float(np.std(left_crop)) < 20.0:
+            continue
+        left_v = float(np.mean(cv2.cvtColor(left_crop, cv2.COLOR_BGR2HSV)[:, :, 2]))
+        hsv = cv2.cvtColor(inner_crop, cv2.COLOR_BGR2HSV)
+        inner_v = float(np.mean(hsv[:, :, 2]))
+        # Locked/uncleared rows are dimmed (left_v ~ 69, inner_v ~ 74); available rows are bright (>=140)
+        if inner_v < 140.0 or left_v < 120.0:
+            continue
+        if diff_filter in ("normal", "hard"):
+            row_diff = _detect_quick_sweep_row_difficulty(screen, y)
+            if row_diff in ("normal", "hard") and row_diff != diff_filter:
+                continue
+        blue_px = int(cv2.countNonZero(cv2.inRange(hsv, (85, 70, 120), (120, 255, 255))))
+        rows.append((y, blue_px >= 120))
+    return rows
+
+
+_QUICK_SWEEP_COUNT_RE = re.compile(r"^\d{1,3}$")
+_QUICK_SWEEP_AP_PREVIEW_RE = re.compile(r"(\d{1,4})\s*[→\-–>]+\s*(\d{1,4})")
+
+
+def read_quick_sweep_count(screen: np.ndarray) -> Optional[int]:
+    """Read the sweep count number box '(935, 850, 155, 76)' at the bottom of '一键快速战斗'.
+
+    First checks raw ROI OCR (fast when cached/mocked); if empty, crops tightly inside
+    the slanted parallelogram dark-slate inner core '(968..1058, 864..914)', scrubs any
+    bright outer border pixels connected to left/right edges so they cannot invert into
+    spurious vertical strokes ('21'/'24'), then inverts, upscales, and pads for OCR.
+    """
+    if screen is None or screen.size == 0:
+        return None
+    boxes = ocr_recognize(screen, roi=(935, 850, 155, 76), min_score=0.45)
+    for b in boxes:
+        if _QUICK_SWEEP_COUNT_RE.match(b.text):
+            return int(b.text)
+    if screen.shape[0] >= 914 and screen.shape[1] >= 1058:
+        crop = screen[864:914, 968:1058]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).copy()
+        # Estimate dark-slate background from top & bottom rows inside the box
+        dark_samples = np.concatenate([gray[0:5, :].ravel(), gray[-5:, :].ravel()])
+        dark_bg = int(np.median(dark_samples[dark_samples < 150])) if np.any(dark_samples < 150) else 80
+        # Remove bright outer parallelogram frame pixels connected to left/right 10px margins
+        h, w = gray.shape
+        bright = (gray > 165).astype(np.uint8)
+        num_labels, labels = cv2.connectedComponents(bright)
+        for lbl in range(1, num_labels):
+            mask = labels == lbl
+            ys, xs = np.where(mask)
+            if xs.size == 0:
+                continue
+            touches_edge = int(xs.min()) <= 9 or int(xs.max()) >= (w - 10)
+            if touches_edge:
+                gray[mask] = dark_bg
+        inv = 255 - gray
+        up = cv2.resize(inv, (0, 0), fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+        bg_val = int(np.median(up[0:10, :]))
+        pad = cv2.cvtColor(
+            cv2.copyMakeBorder(up, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=bg_val),
+            cv2.COLOR_GRAY2BGR,
+        )
+        inv_boxes = ocr_recognize(pad, min_score=0.35)
+        for b in inv_boxes:
+            if _QUICK_SWEEP_COUNT_RE.match(b.text):
+                return int(b.text)
+    return None
+
+
+def read_quick_sweep_ap_preview(screen: np.ndarray) -> Optional[Tuple[int, int]]:
+    """Parse AP cost preview pill above '一键快速战斗' button, e.g. '227→217' -> (227, 217)."""
+    if screen is None or screen.size == 0:
+        return None
+    boxes = ocr_recognize(screen, roi=(1600, 790, 270, 65), min_score=0.40)
+    for b in boxes:
+        m = _QUICK_SWEEP_AP_PREVIEW_RE.search(b.raw_text)
+        if m:
+            before_ap, after_ap = int(m.group(1)), int(m.group(2))
+            if before_ap >= after_ap >= 0:
+                return before_ap, after_ap
+    return None
+
+
+def is_backpack_open(screen: np.ndarray) -> bool:
+    """Return True when the Backpack ('道具' or '装备') screen is active."""
+    if screen is None or screen.size == 0:
+        return False
+    boxes = ocr_recognize(screen, roi=(70, 0, 320, 100), min_score=0.50)
+    return has_any_text(boxes, ("道具", "装备"), exact=True)
+
+
+def is_register_target_open(screen: np.ndarray) -> bool:
+    """Return True when the '目标选择' modal is active."""
+    if screen is None or screen.size == 0:
+        return False
+    return has_any_text(ocr_recognize(screen, roi=(760, 100, 400, 100), min_score=0.50), ("目标选择",))
+
+
+def is_display_settings_open(screen: np.ndarray) -> bool:
+    """Return True when the '显示设置' filter modal is active."""
+    if screen is None or screen.size == 0:
+        return False
+    return has_any_text(ocr_recognize(screen, roi=(760, 80, 400, 100), min_score=0.50), ("显示设置",))
 
 
 def detect_screen_by_ocr(screen: np.ndarray) -> str:
@@ -540,6 +686,8 @@ def detect_screen_by_ocr(screen: np.ndarray) -> str:
         ("schedule_all", ("全部日程",)),
         ("cafe_earnings", ("咖啡厅收益",)),
         ("cafe_invite", ("桃信邀请",)),
+        ("register_target_modal", ("目标选择",)),
+        ("display_settings_modal", ("显示设置",)),
         ("stage_info", ("任务信息",)),
     ]
     for screen_name, kws in modal_map:
@@ -597,6 +745,8 @@ def detect_screen_by_ocr(screen: np.ndarray) -> str:
         return "cafe"
     if has_any_text(boxes, ("邮箱",), roi=header_roi):
         return "mail"
+    if has_any_text(boxes, ("道具", "装备"), roi=header_roi, exact=True):
+        return "backpack"
     if has_any_text(boxes, ("小组",), roi=header_roi):
         return "club"
     if has_any_text(boxes, ("选择剧情",), roi=header_roi):
@@ -678,6 +828,14 @@ def detect_current_screen(screen: np.ndarray, use_ocr: bool = True) -> str:
                 modal_boxes = ocr_recognize(screen, roi=(740, 90, 440, 130), min_score=0.55)
                 if has_any_text(modal_boxes, ("快速制造",)):
                     return "quick_craft_modal"
+            if screen_name == "mission" and use_ocr and find_modal_close_x(screen, threshold=0.78).found:
+                modal_boxes = ocr_recognize(screen, roi=(740, 80, 440, 120), min_score=0.50)
+                if has_any_text(modal_boxes, ("显示设置",)):
+                    return "display_settings_modal"
+                if has_any_text(modal_boxes, ("目标选择",)):
+                    return "register_target_modal"
+                if has_any_text(modal_boxes, ("一键快速战斗",)):
+                    return "hard_sweep_modal"
             return screen_name
 
     if match_template(screen, "header_cafe", roi=(90, 0, 420, 100), threshold=0.80).found:
@@ -696,3 +854,103 @@ def detect_current_screen(screen: np.ndarray, use_ocr: bool = True) -> str:
         return detect_screen_by_ocr(screen)
 
     return "unknown"
+
+
+# --- Normal Mission (普通关) lightweight vision helpers calibrated at 1920x1080 ---
+
+_MISSION_AREA_RE = re.compile(r"第\s*(\d{1,2})\s*任务")
+_MISSION_STAGE_RE = re.compile(r"(\d{1,2})\s*[-–—－]\s*(\d{1,2})")
+_AP_RATIO_RE = re.compile(r"(\d{1,4})\s*/\s*(\d{2,4})")
+
+
+def detect_mission_difficulty(screen: np.ndarray) -> str:
+    """Detect active difficulty tab on '选择地点' screen: 'normal', 'hard', or 'unknown'.
+
+    Uses fast HSV color stats calibrated on MuMu 12 1080p:
+    - Normal active: left tab dark slate-blue (S ~ 121, V ~ 104), right tab white (S ~ 12, V ~ 244).
+    - Hard active: left tab white (S ~ 12, V ~ 244), right tab crimson red (S ~ 175, V ~ 202).
+    """
+    if screen is None or screen.size == 0 or screen.shape[0] < 270 or screen.shape[1] < 1800:
+        return "unknown"
+    normal_crop = screen[205:260, 1020:1380]
+    hard_crop = screen[205:260, 1420:1780]
+    n_hsv = cv2.cvtColor(normal_crop, cv2.COLOR_BGR2HSV)
+    h_hsv = cv2.cvtColor(hard_crop, cv2.COLOR_BGR2HSV)
+    n_s, n_v = float(np.mean(n_hsv[:, :, 1])), float(np.mean(n_hsv[:, :, 2]))
+    h_s, h_v = float(np.mean(h_hsv[:, :, 1])), float(np.mean(h_hsv[:, :, 2]))
+
+    if n_s >= 50.0 and n_v <= 170.0 and h_v >= 190.0 and h_s <= 50.0:
+        return "normal"
+    if h_s >= 80.0 and n_v >= 190.0 and n_s <= 50.0:
+        return "hard"
+    return "unknown"
+
+
+def detect_mission_area_arrows(screen: np.ndarray) -> Tuple[bool, bool]:
+    """Return (has_left_arrow, has_right_arrow) on '选择地点' screen."""
+    if screen is None or screen.size == 0 or screen.shape[0] < 610 or screen.shape[1] < 1900:
+        return False, False
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    left_crop = hsv[480:600, 25:100]
+    right_crop = hsv[480:600, 1820:1895]
+    left_px = int(cv2.countNonZero(cv2.inRange(left_crop, (95, 70, 50), (130, 255, 185))))
+    right_px = int(cv2.countNonZero(cv2.inRange(right_crop, (95, 70, 50), (130, 255, 185))))
+    return left_px >= 250, right_px >= 250
+
+
+def read_mission_area_number(screen: np.ndarray) -> Optional[int]:
+    """Parse current mission area number from the left header card via small-ROI OCR."""
+    if screen is None or screen.size == 0:
+        return None
+    boxes = ocr_recognize(screen, roi=(150, 200, 340, 130), min_score=0.45)
+    for b in boxes:
+        m = _MISSION_AREA_RE.search(b.text)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 99:
+                return num
+    # Fallback: standalone 1-2 digit box under '区域' badge (x~214, y~289)
+    for b in boxes:
+        if 170 <= b.cx <= 265 and 265 <= b.cy <= 325 and b.text.isdigit():
+            num = int(b.text)
+            if 1 <= num <= 99:
+                return num
+    return None
+
+
+def detect_visible_normal_stages(screen: np.ndarray) -> List[Tuple[int, int, int]]:
+    """Parse visible stage rows on the right list of '选择地点' (normal tab).
+
+    Returns sorted list of (area, stage_num, row_center_y) for fully tappable rows.
+    """
+    if screen is None or screen.size == 0:
+        return []
+    boxes = ocr_recognize(screen, roi=(1000, 275, 165, 680), min_score=0.45)
+    rows: Dict[Tuple[int, int], int] = {}
+    for b in boxes:
+        m = _MISSION_STAGE_RE.search(b.text)
+        if not m:
+            continue
+        area = int(m.group(1))
+        st = int(m.group(2))
+        if not (1 <= area <= 99 and 1 <= st <= 10):
+            continue
+        # Ensure the row's '入场' button (center ~ b.cy + 16) is cleanly inside list viewport
+        if 325 <= b.cy <= 890:
+            rows[(area, st)] = b.cy
+    return sorted(((a, s, y) for (a, s), y in rows.items()), key=lambda t: t[1])
+
+
+def read_current_ap(screen: np.ndarray) -> Optional[Tuple[int, int]]:
+    """Parse top-bar AP counter '(current, max)' via small-ROI OCR."""
+    if screen is None or screen.size == 0:
+        return None
+    boxes = ocr_recognize(screen, roi=(740, 0, 270, 75), min_score=0.45)
+    for b in boxes:
+        m = _AP_RATIO_RE.search(b.text)
+        if m:
+            cur_ap = int(m.group(1))
+            max_ap = int(m.group(2))
+            if max_ap >= 30 and cur_ap <= 9999:
+                return cur_ap, max_ap
+    return None

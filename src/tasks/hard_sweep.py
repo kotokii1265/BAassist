@@ -244,6 +244,25 @@ def run_quick_sweep(
 
 def run_hard_sweep(nav: Navigator, timeout: float = 120.0, max_steps: int = 120) -> None:
     cfg = nav.config.hard_sweep
+    if cfg.use_target_mode and any(t.enabled for t in cfg.targets):
+        from .quick_sweep_target import run_quick_sweep_by_targets
+
+        run_quick_sweep_by_targets(
+            nav=nav,
+            task_id="hard_sweep",
+            label_prefix="困难目标扫荡",
+            difficulty="hard",
+            default_category="eleph",
+            targets=cfg.targets,
+            preset_tab=cfg.target_preset_tab,
+            pick_stage_index=cfg.pick_stage_index,
+            match_threshold=cfg.match_threshold,
+            batch_sweeps=cfg.batch_sweeps,
+            stage_ap_cost=20,
+            timeout=max(timeout, 120.0 + len(cfg.targets) * 180.0),
+            max_steps=max(max_steps, 120 + len(cfg.targets) * 160),
+        )
+        return
     run_quick_sweep(
         nav=nav,
         task_id="hard_sweep",

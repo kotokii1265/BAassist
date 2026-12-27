@@ -23,7 +23,15 @@ from .vision import detect_current_screen, task_for_screen
 LogCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str, str], None]
 
-CAMPAIGN_TASKS = {"pvp", "bounty", "scrimmage", "commission", "hard_sweep", "normal_sweep"}
+CAMPAIGN_TASKS = {
+    "pvp",
+    "bounty",
+    "scrimmage",
+    "commission",
+    "hard_sweep",
+    "normal_sweep",
+    "normal_material",
+}
 TASK_NAME_MAP = dict(TASK_ORDER)
 
 

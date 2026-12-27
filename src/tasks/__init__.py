@@ -9,6 +9,7 @@ from .free_pack import run_free_pack
 from .hard_sweep import run_hard_sweep
 from .mail import run_mail
 from .momotalk import run_momotalk
+from .normal_material import run_normal_material
 from .normal_sweep import run_normal_sweep
 from .pvp import run_pvp
 from .schedule import run_schedule
@@ -26,6 +27,7 @@ TASK_HANDLERS = {
     "commission": run_commission,
     "hard_sweep": run_hard_sweep,
     "normal_sweep": run_normal_sweep,
+    "normal_material": run_normal_material,
     "crafting": run_crafting,
     "schedule": run_schedule,
     "cafe": run_cafe,

@@ -5,11 +5,13 @@ from __future__ import annotations
 import datetime
 import html
 import os
+import shutil
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+import cv2
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..adb_client import AdbClient, discover_adb, discover_mumu_devices
+from ..backpack_scanner import scan_backpack_to_library
 from ..config import (
     BASE_DIR,
     BOUNTY_LOCATIONS,
@@ -43,17 +46,67 @@ from ..config import (
     SCRIMMAGE_ACADEMIES,
     TASK_ORDER,
     AppConfig,
+    MaterialTargetConfig,
 )
+from ..material_library import MaterialLibrary, infer_category_from_text, infer_tier_from_text
+from ..material_matcher import (
+    match_material_in_register_grid,
+    match_material_in_stage_info,
+    prepare_material_template,
+)
+from ..normal_drop_cache import NormalDropCache, get_materials_dir
 from ..ocr import format_ocr_summary, ocr_recognize
 from ..state_machine import detect_global_popup
 from ..vision import (
     analyze_schedule_grid,
     detect_cafe_head_symbols,
     detect_current_screen,
+    is_register_target_open,
+    load_image,
     match_template,
     save_image,
 )
+from .material_crop_dialog import MaterialCropDialog
+from .material_library_dialog import MaterialLibraryDialog
+from .material_target_widget import MaterialTargetListWidget
 from .worker import DailyWorker
+
+
+class _BackpackScanWorker(QThread):
+    """Background worker to scan Backpack into MaterialLibrary without freezing GUI."""
+
+    log_signal = Signal(str, str)
+    finished_signal = Signal(dict)
+
+    def __init__(self, adb_path: str, serial: str, parent=None) -> None:
+        super().__init__(parent)
+        self.adb_path = adb_path
+        self.serial = serial
+
+    def run(self) -> None:
+        adb = AdbClient(self.adb_path, self.serial)
+        ok, msg = adb.connect()
+        if not ok:
+            self.log_signal.emit("ERROR", msg)
+            self.finished_signal.emit({"ok": False})
+            return
+        self.log_signal.emit("INFO", f"开始只读扫描背包入库 ({adb.serial})，绝不点击『使用』")
+        try:
+            lib = MaterialLibrary()
+            stats = scan_backpack_to_library(
+                adb=adb,
+                library=lib,
+                categories=("equipment", "eleph"),
+                max_pages_per_tab=6,
+                log=lambda lvl, m: self.log_signal.emit(lvl, m),
+                return_lobby=True,
+            )
+            stats["ok"] = True
+            stats["total"] = lib.count()
+            self.finished_signal.emit(stats)
+        except Exception as exc:
+            self.log_signal.emit("ERROR", f"背包扫描异常: {exc}")
+            self.finished_signal.emit({"ok": False})
 
 SCHALE_QSS = """
 QMainWindow, QWidget {
@@ -180,14 +233,15 @@ class MainWindow(QMainWindow):
                 self.config.save(config_path)
 
         self.worker: DailyWorker | None = None
+        self.scan_worker: _BackpackScanWorker | None = None
         self.task_checks: Dict[str, QCheckBox] = {}
         self.task_badges: Dict[str, QLabel] = {}
         self.hard_tab_checks: Dict[int, QCheckBox] = {}
         self.normal_tab_checks: Dict[int, QCheckBox] = {}
         self._loading_ui = False
 
-        self.setWindowTitle("BAassist - 碧蓝档案国服官服日常助手 (MuMu 12 · 1080p)")
-        self.resize(1060, 740)
+        self.setWindowTitle("BAassist v0.3.0 - 碧蓝档案国服官服自动化助手 (MuMu 12 · 1080p)")
+        self.resize(1100, 760)
         self.setStyleSheet(SCHALE_QSS)
 
         self._build_ui()
@@ -311,6 +365,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_tab_sweeps(), "悬赏 / 学院 / 委托")
         self.tabs.addTab(self._build_tab_hard_craft_pvp(), "扫荡 / 制造 / 竞技场")
+        self.tabs.addTab(self._build_tab_normal_material(), "材料刷普通关")
         self.tabs.addTab(self._build_tab_schedule_cafe(), "日程 / 咖啡厅")
         self.tabs.addTab(self._build_tab_momotalk_story(), "桃信 / 剧情")
         self.tabs.addTab(self._build_tab_advanced(), "高级设置")
@@ -452,6 +507,47 @@ class MainWindow(QMainWindow):
         self.chk_hard_max = QCheckBox("点击『最大值』(扫荡各关卡剩余全部次数)")
         self.chk_hard_max.stateChanged.connect(self._save_ui_to_config)
         hl.addWidget(self.chk_hard_max)
+
+        # Hard target-mode controls (reuses preset + '登记目标', defaults to separate Tab 3)
+        self.chk_hard_target_mode = QCheckBox("启用『登记目标』模式（按目标神名文字/材料动态更改困难预设）")
+        self.chk_hard_target_mode.stateChanged.connect(self._on_hard_target_mode_toggled)
+        hl.addWidget(self.chk_hard_target_mode)
+
+        ht_row = QHBoxLayout()
+        ht_row.addWidget(QLabel("目标预设组:"))
+        self.cmb_hard_target_tab = QComboBox()
+        for i in range(1, 8):
+            self.cmb_hard_target_tab.addItem(f"预设组 {i}", i)
+        self.cmb_hard_target_tab.currentIndexChanged.connect(self._save_ui_to_config)
+        ht_row.addWidget(self.cmb_hard_target_tab)
+
+        ht_row.addWidget(QLabel("关卡选择:"))
+        self.cmb_hard_pick_idx = QComboBox()
+        self.cmb_hard_pick_idx.addItem("第 1 个可用困难关（默认）", 1)
+        self.cmb_hard_pick_idx.addItem("第 2 个可用困难关", 2)
+        self.cmb_hard_pick_idx.addItem("第 3 个可用困难关", 3)
+        self.cmb_hard_pick_idx.addItem("全部可用困难关", 0)
+        self.cmb_hard_pick_idx.currentIndexChanged.connect(self._save_ui_to_config)
+        ht_row.addWidget(self.cmb_hard_pick_idx)
+
+        btn_hard_lib = QPushButton("从素材库添加")
+        btn_hard_lib.clicked.connect(lambda: self._pick_from_library(is_hard=True))
+        btn_hard_crop = QPushButton("截屏框选")
+        btn_hard_crop.clicked.connect(lambda: self._crop_material_from_device(is_hard=True))
+        btn_hard_imp = QPushButton("导入截图")
+        btn_hard_imp.clicked.connect(lambda: self._import_material_image(is_hard=True))
+        ht_row.addWidget(btn_hard_lib)
+        ht_row.addWidget(btn_hard_crop)
+        ht_row.addWidget(btn_hard_imp)
+        hl.addLayout(ht_row)
+
+        self.hard_target_widget = MaterialTargetListWidget(
+            empty_hint="尚未添加困难目标（如爱露/伊织神名文字）。启用上方勾选后将自动在目标预设组登记并刷取。",
+            resolve_path=self._resolve_mat_img_path,
+        )
+        self.hard_target_widget.setMinimumHeight(110)
+        self.hard_target_widget.changed.connect(self._save_ui_to_config)
+        hl.addWidget(self.hard_target_widget)
         layout.addWidget(hard_box)
 
         # Normal Quick Sweep
@@ -639,6 +735,273 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _build_tab_normal_material(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(8)
+
+        # Top action toolbar
+        bar = QHBoxLayout()
+        self.btn_mat_lib = QPushButton("从素材库添加")
+        self.btn_mat_lib.clicked.connect(lambda: self._pick_from_library(is_hard=False))
+        bar.addWidget(self.btn_mat_lib)
+
+        self.btn_mat_scan_bag = QPushButton("从背包扫描入库")
+        self.btn_mat_scan_bag.clicked.connect(self._scan_backpack_library)
+        bar.addWidget(self.btn_mat_scan_bag)
+
+        self.btn_mat_crop = QPushButton("从模拟器截屏框选")
+        self.btn_mat_crop.clicked.connect(lambda: self._crop_material_from_device(is_hard=False))
+        bar.addWidget(self.btn_mat_crop)
+
+        self.btn_mat_import = QPushButton("导入截图")
+        self.btn_mat_import.clicked.connect(lambda: self._import_material_image(is_hard=False))
+        bar.addWidget(self.btn_mat_import)
+
+        self.btn_mat_test = QPushButton("当前画面匹配测试")
+        self.btn_mat_test.clicked.connect(self._test_material_match_live)
+        bar.addWidget(self.btn_mat_test)
+
+        self.lbl_cache_info = QLabel("素材库: 0 项")
+        self.lbl_cache_info.setStyleSheet("color: #475569; font-weight: 600;")
+        bar.addWidget(self.lbl_cache_info)
+        bar.addStretch(1)
+        layout.addLayout(bar)
+
+        # Material target queue list (supports category + T1..T10 tier filter per row)
+        list_box = QGroupBox("目标材料队列（按从上到下顺序刷取，默认不勾选任务）")
+        list_outer = QVBoxLayout(list_box)
+        self.normal_target_widget = MaterialTargetListWidget(
+            empty_hint="尚未添加目标材料。请点击上方『从素材库添加』『从背包扫描入库』『截屏框选』或『导入截图』。",
+            resolve_path=self._resolve_mat_img_path,
+        )
+        self.normal_target_widget.changed.connect(self._save_ui_to_config)
+        list_outer.addWidget(self.normal_target_widget, 1)
+        layout.addWidget(list_box, 1)
+
+        # Strategy settings (Quick Sweep preset + Register Target)
+        strat_box = QGroupBox("一键快速战斗预设策略（与困难预设组分开设置）")
+        sf = QGridLayout(strat_box)
+        self.cmb_mat_preset_tab = QComboBox()
+        for i in range(1, 8):
+            self.cmb_mat_preset_tab.addItem(f"预设组 {i}", i)
+        self.cmb_mat_preset_tab.currentIndexChanged.connect(self._save_ui_to_config)
+
+        self.cmb_mat_pick_idx = QComboBox()
+        self.cmb_mat_pick_idx.addItem("第 1 个可用关（默认）", 1)
+        self.cmb_mat_pick_idx.addItem("第 2 个可用关", 2)
+        self.cmb_mat_pick_idx.addItem("第 3 个可用关", 3)
+        self.cmb_mat_pick_idx.addItem("全部可用关", 0)
+        self.cmb_mat_pick_idx.currentIndexChanged.connect(self._save_ui_to_config)
+
+        self.spn_mat_threshold = QDoubleSpinBox()
+        self.spn_mat_threshold.setRange(0.55, 0.99)
+        self.spn_mat_threshold.setSingleStep(0.02)
+        self.spn_mat_threshold.setDecimals(2)
+        self.spn_mat_threshold.valueChanged.connect(self._save_ui_to_config)
+
+        self.spn_mat_batch = QSpinBox()
+        self.spn_mat_batch.setRange(1, 20)
+        self.spn_mat_batch.valueChanged.connect(self._save_ui_to_config)
+
+        lbl_mat_note = QLabel(
+            "说明：支持在『显示设置』按类别 + T1~T10 装备阶数精准筛选，匹配后取消旧勾选，默认只勾第 N 个可用普通关并结合体力预览闭环调数。"
+        )
+        lbl_mat_note.setWordWrap(True)
+        lbl_mat_note.setStyleSheet("color: #475569; font-weight: normal;")
+
+        sf.addWidget(QLabel("使用预设组:"), 0, 0)
+        sf.addWidget(self.cmb_mat_preset_tab, 0, 1)
+        sf.addWidget(QLabel("复数关卡选择:"), 0, 2)
+        sf.addWidget(self.cmb_mat_pick_idx, 0, 3)
+        sf.addWidget(QLabel("匹配阈值:"), 1, 0)
+        sf.addWidget(self.spn_mat_threshold, 1, 1)
+        sf.addWidget(QLabel("掉落模式单批扫荡:"), 1, 2)
+        sf.addWidget(self.spn_mat_batch, 1, 3)
+        sf.addWidget(lbl_mat_note, 2, 0, 1, 4)
+        layout.addWidget(strat_box)
+
+        return page
+
+    def _resolve_mat_img_path(self, raw_path: str) -> Path:
+        p = Path(raw_path)
+        return p if p.is_absolute() else (BASE_DIR / p)
+
+    def _refresh_cache_badge(self) -> None:
+        if not hasattr(self, "lbl_cache_info"):
+            return
+        try:
+            lib_cnt = MaterialLibrary().count()
+            self.lbl_cache_info.setText(f"素材库: {lib_cnt} 项")
+        except Exception:
+            self.lbl_cache_info.setText("素材库: 0 项")
+
+    def _pick_from_library(self, is_hard: bool = False) -> None:
+        lib = MaterialLibrary()
+        if lib.count() == 0:
+            lib.import_legacy_materials()
+        dlg = MaterialLibraryDialog(
+            library=lib,
+            default_category="eleph" if is_hard else "equipment",
+            parent=self,
+        )
+        if dlg.exec() == MaterialLibraryDialog.DialogCode.Accepted and dlg.selected_items:
+            widget = self.hard_target_widget if is_hard else self.normal_target_widget
+            for entry in dlg.selected_items:
+                widget.append_target(
+                    MaterialTargetConfig(
+                        name=entry.name,
+                        image_path=entry.image_path,
+                        enabled=True,
+                        stop_mode="sweeps",
+                        target_count=3 if not is_hard else 3,
+                        primary_only=True,
+                        preferred_area=0,
+                        category=entry.category,
+                        tier=entry.tier,
+                    )
+                )
+            self.append_log(
+                "OK",
+                f"已从素材库添加 {len(dlg.selected_items)} 项到{'困难' if is_hard else '普通'}目标列表",
+            )
+            self._refresh_cache_badge()
+
+    def _scan_backpack_library(self) -> None:
+        if self.scan_worker is not None and self.scan_worker.isRunning():
+            self.append_log("WARN", "背包扫描已在运行中，请稍候...")
+            return
+        self._save_ui_to_config()
+        self.btn_mat_scan_bag.setEnabled(False)
+        self.scan_worker = _BackpackScanWorker(
+            self.config.adb.adb_path,
+            self.config.adb.device_serial,
+            parent=self,
+        )
+        self.scan_worker.log_signal.connect(self.append_log)
+        self.scan_worker.finished_signal.connect(self._on_backpack_scan_finished)
+        self.scan_worker.start()
+
+    def _on_backpack_scan_finished(self, stats: dict) -> None:
+        self.btn_mat_scan_bag.setEnabled(True)
+        self.scan_worker = None
+        self._refresh_cache_badge()
+        if stats.get("ok"):
+            self.append_log(
+                "OK",
+                f"素材库已更新，当前共 {stats.get('total', 0)} 项（新增/更新 {stats.get('added', 0)} 项）",
+            )
+
+    def _on_hard_target_mode_toggled(self) -> None:
+        self._sync_spin_enabled_states()
+        self._save_ui_to_config()
+
+    def _add_material_target(self, name: str, path: Path, is_hard: bool = False) -> None:
+        try:
+            rel = path.resolve().relative_to(BASE_DIR.resolve()).as_posix()
+        except ValueError:
+            rel = str(path)
+        cat = infer_category_from_text(name)
+        if cat == "material" and is_hard:
+            cat = "eleph"
+        tier = infer_tier_from_text(name) if cat == "equipment" else 0
+        tgt = MaterialTargetConfig(
+            name=name,
+            image_path=rel,
+            enabled=True,
+            stop_mode="sweeps",
+            target_count=3,
+            primary_only=True,
+            preferred_area=0,
+            category=cat,
+            tier=tier,
+        )
+        widget = self.hard_target_widget if is_hard else self.normal_target_widget
+        widget.append_target(tgt)
+        self.append_log("OK", f"已添加目标材料到{'困难' if is_hard else '普通'}列表: {name} ({rel})")
+
+    def _crop_material_from_device(self, is_hard: bool = False) -> None:
+        self._save_ui_to_config()
+        adb = AdbClient(self.config.adb.adb_path, self.config.adb.device_serial)
+        ok, msg = adb.connect()
+        if not ok:
+            self.append_log("ERROR", msg)
+            return
+        self._sync_discovered_serial(adb)
+        try:
+            screen = adb.screencap()
+        except Exception as exc:
+            self.append_log("ERROR", f"截屏失败: {exc}")
+            return
+        dlg = MaterialCropDialog(screen, output_dir=get_materials_dir(), parent=self)
+        if dlg.exec() == MaterialCropDialog.DialogCode.Accepted and dlg.saved_path is not None:
+            self._add_material_target(dlg.saved_name, dlg.saved_path, is_hard=is_hard)
+
+    def _import_material_image(self, is_hard: bool = False) -> None:
+        src_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择材料图标截图",
+            str(get_materials_dir()),
+            "图片文件 (*.png *.jpg *.jpeg *.bmp);;所有文件 (*.*)",
+        )
+        if not src_path:
+            return
+        src = Path(src_path)
+        mat_dir = get_materials_dir()
+        dst = mat_dir / src.name
+        if src.resolve() != dst.resolve():
+            idx = 2
+            while dst.exists():
+                dst = mat_dir / f"{src.stem}_{idx}{src.suffix}"
+                idx += 1
+            shutil.copy2(src, dst)
+        self._add_material_target(src.stem, dst, is_hard=is_hard)
+
+    def _test_material_match_live(self) -> None:
+        self._save_ui_to_config()
+        targets = self.normal_target_widget.get_targets()
+        if not targets:
+            self.append_log("WARN", "材料列表为空，请先添加目标材料")
+            return
+        adb = AdbClient(self.config.adb.adb_path, self.config.adb.device_serial)
+        ok, msg = adb.connect()
+        if not ok:
+            self.append_log("ERROR", msg)
+            return
+        self._sync_discovered_serial(adb)
+        try:
+            screen = adb.screencap()
+            scr_name = detect_current_screen(screen)
+            thr = float(self.config.normal_material.match_threshold)
+            self.append_log("INFO", f"当前画面={scr_name} | 匹配阈值={thr:.2f} | 正在测试材料队列...")
+            for tgt in targets:
+                p = self._resolve_mat_img_path(tgt.image_path)
+                if not p.is_file():
+                    self.append_log("WARN", f"  [{tgt.name}] 截图缺失: {p}")
+                    continue
+                tmpl = prepare_material_template(load_image(p))
+                if is_register_target_open(screen):
+                    m = match_material_in_register_grid(screen, tmpl, threshold=thr)
+                    mode_tag = "目标选择"
+                else:
+                    m = match_material_in_stage_info(screen, tmpl, threshold=thr, primary_only=False)
+                    mode_tag = "任务信息"
+                self.append_log(
+                    "OK" if m.found else "INFO",
+                    f"  [{tgt.name}] ({mode_tag}) {'命中' if m.found else '未命中'} | 槽位={m.slot_index} "
+                    f"| 总分={m.score:.3f} (bgr={m.bgr_score:.3f}, hsv={m.hsv_score:.3f})",
+                )
+        except Exception as exc:
+            self.append_log("ERROR", f"匹配测试失败: {exc}")
+
+    def _clear_drop_cache(self) -> None:
+        try:
+            NormalDropCache().clear()
+            self._refresh_cache_badge()
+            self.append_log("OK", "已清空本地普通关掉落缓存")
+        except Exception as exc:
+            self.append_log("ERROR", f"清空缓存失败: {exc}")
+
     def _build_tab_advanced(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -702,6 +1065,11 @@ class MainWindow(QMainWindow):
             for idx, chk in self.hard_tab_checks.items():
                 chk.setChecked(idx in c.hard_sweep.preset_tabs)
             self.chk_hard_max.setChecked(c.hard_sweep.use_max)
+            self.chk_hard_target_mode.setChecked(c.hard_sweep.use_target_mode)
+            self.cmb_hard_target_tab.setCurrentIndex(max(0, min(6, int(c.hard_sweep.target_preset_tab) - 1)))
+            hp_idx = max(0, self.cmb_hard_pick_idx.findData(int(c.hard_sweep.pick_stage_index)))
+            self.cmb_hard_pick_idx.setCurrentIndex(hp_idx)
+            self.hard_target_widget.set_targets(c.hard_sweep.targets)
 
             for idx, chk in self.normal_tab_checks.items():
                 chk.setChecked(idx in c.normal_sweep.preset_tabs)
@@ -732,6 +1100,14 @@ class MainWindow(QMainWindow):
             self.chk_story_group.setChecked(c.story.include_group)
             self.chk_story_main.setChecked(c.story.include_main)
             self.spn_story_max.setValue(int(c.story.max_episodes))
+
+            self.normal_target_widget.set_targets(c.normal_material.targets)
+            self.cmb_mat_preset_tab.setCurrentIndex(max(0, min(6, int(c.normal_material.preset_tab) - 1)))
+            mp_idx = max(0, self.cmb_mat_pick_idx.findData(int(c.normal_material.pick_stage_index)))
+            self.cmb_mat_pick_idx.setCurrentIndex(mp_idx)
+            self.spn_mat_threshold.setValue(float(c.normal_material.match_threshold))
+            self.spn_mat_batch.setValue(int(c.normal_material.batch_sweeps))
+            self._refresh_cache_badge()
         finally:
             self._loading_ui = False
         self._sync_spin_enabled_states()
@@ -742,6 +1118,10 @@ class MainWindow(QMainWindow):
         self.spn_com_cnt.setEnabled(not self.chk_com_max.isChecked())
         self.spn_normal_cnt.setEnabled(not self.chk_normal_max.isChecked())
         self.spn_craft_cnt.setEnabled(not self.chk_craft_max.isChecked())
+        ht_on = self.chk_hard_target_mode.isChecked()
+        self.cmb_hard_target_tab.setEnabled(ht_on)
+        self.cmb_hard_pick_idx.setEnabled(ht_on)
+        self.hard_target_widget.setEnabled(ht_on)
 
     def _on_max_toggled(self) -> None:
         self._sync_spin_enabled_states()
@@ -778,6 +1158,10 @@ class MainWindow(QMainWindow):
         tabs = [idx for idx, chk in self.hard_tab_checks.items() if chk.isChecked()]
         c.hard_sweep.preset_tabs = tabs or [2]
         c.hard_sweep.use_max = self.chk_hard_max.isChecked()
+        c.hard_sweep.use_target_mode = self.chk_hard_target_mode.isChecked()
+        c.hard_sweep.target_preset_tab = int(self.cmb_hard_target_tab.currentData() or 3)
+        c.hard_sweep.pick_stage_index = int(self.cmb_hard_pick_idx.currentData()) if self.cmb_hard_pick_idx.currentData() is not None else 1
+        c.hard_sweep.targets = self.hard_target_widget.get_targets()
 
         ntabs = [idx for idx, chk in self.normal_tab_checks.items() if chk.isChecked()]
         c.normal_sweep.preset_tabs = ntabs or [1]
@@ -808,6 +1192,12 @@ class MainWindow(QMainWindow):
         c.story.include_group = self.chk_story_group.isChecked()
         c.story.include_main = self.chk_story_main.isChecked()
         c.story.max_episodes = int(self.spn_story_max.value())
+
+        c.normal_material.targets = self.normal_target_widget.get_targets()
+        c.normal_material.preset_tab = int(self.cmb_mat_preset_tab.currentData() or 1)
+        c.normal_material.pick_stage_index = int(self.cmb_mat_pick_idx.currentData()) if self.cmb_mat_pick_idx.currentData() is not None else 1
+        c.normal_material.match_threshold = float(self.spn_mat_threshold.value())
+        c.normal_material.batch_sweeps = int(self.spn_mat_batch.value())
 
         c.save(self.config_path)
 
@@ -944,6 +1334,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(False)
         self.btn_diag.setEnabled(True)
         self.worker = None
+        self._refresh_cache_badge()
 
     def _update_task_badge(self, task_id: str, status: str) -> None:
         badge = self.task_badges.get(task_id)
@@ -981,6 +1372,8 @@ class MainWindow(QMainWindow):
         os.startfile(str(BASE_DIR))
 
     def closeEvent(self, event) -> None:
+        if self.scan_worker is not None and self.scan_worker.isRunning():
+            self.scan_worker.wait(1500)
         if self.worker is not None and self.worker.isRunning():
             reply = QMessageBox.question(
                 self,

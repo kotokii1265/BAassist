@@ -53,9 +53,43 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     cfg.scrimmage.academy = "歌赫娜"
     cfg.scrimmage.stage = 2
     cfg.hard_sweep.preset_tabs = [1, 2, 5]
+    cfg.hard_sweep.use_target_mode = True
+    cfg.hard_sweep.target_preset_tab = 4
+    cfg.hard_sweep.pick_stage_index = 0
+    cfg.hard_sweep.match_threshold = 0.82
+    cfg.hard_sweep.batch_sweeps = 2
+    from src.config import MaterialTargetConfig
+    cfg.hard_sweep.targets = [
+        MaterialTargetConfig(
+            name="星野的神名文字",
+            image_path="materials/library/eleph/hoshino.png",
+            enabled=True,
+            stop_mode="sweeps",
+            target_count=3,
+            category="eleph",
+            tier=0,
+        )
+    ]
     cfg.normal_sweep.preset_tabs = [3, 4]
     cfg.normal_sweep.use_max = False
     cfg.normal_sweep.count = 5
+    cfg.normal_material.preset_tab = 3
+    cfg.normal_material.pick_stage_index = 2
+    cfg.normal_material.match_threshold = 0.84
+    cfg.normal_material.batch_sweeps = 4
+    cfg.normal_material.targets = [
+        MaterialTargetConfig(
+            name="测试发卡",
+            image_path="materials/test_pin.png",
+            enabled=True,
+            stop_mode="drops",
+            target_count=10,
+            primary_only=False,
+            preferred_area=29,
+            category="equipment",
+            tier=10,
+        )
+    ]
     cfg.momotalk.max_chats = 12
     cfg.momotalk.skip_story = False
     cfg.story.include_mini = True
@@ -75,9 +109,29 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert loaded.scrimmage.academy == "歌赫娜"
     assert loaded.scrimmage.stage == 2
     assert loaded.hard_sweep.preset_tabs == [1, 2, 5]
+    assert loaded.hard_sweep.use_target_mode is True
+    assert loaded.hard_sweep.target_preset_tab == 4
+    assert loaded.hard_sweep.pick_stage_index == 0
+    assert loaded.hard_sweep.match_threshold == 0.82
+    assert loaded.hard_sweep.batch_sweeps == 2
+    assert len(loaded.hard_sweep.targets) == 1
+    assert loaded.hard_sweep.targets[0].category == "eleph"
+    assert loaded.hard_sweep.targets[0].tier == 0
     assert loaded.normal_sweep.preset_tabs == [3, 4]
     assert loaded.normal_sweep.use_max is False
     assert loaded.normal_sweep.count == 5
+    assert loaded.normal_material.preset_tab == 3
+    assert loaded.normal_material.pick_stage_index == 2
+    assert loaded.normal_material.match_threshold == 0.84
+    assert loaded.normal_material.batch_sweeps == 4
+    assert len(loaded.normal_material.targets) == 1
+    assert loaded.normal_material.targets[0].name == "测试发卡"
+    assert loaded.normal_material.targets[0].stop_mode == "drops"
+    assert loaded.normal_material.targets[0].target_count == 10
+    assert loaded.normal_material.targets[0].primary_only is False
+    assert loaded.normal_material.targets[0].preferred_area == 29
+    assert loaded.normal_material.targets[0].category == "equipment"
+    assert loaded.normal_material.targets[0].tier == 10
     assert loaded.momotalk.max_chats == 12
     assert loaded.momotalk.skip_story is False
     assert loaded.story.include_mini is True
@@ -100,9 +154,16 @@ def test_gui_main_window_offscreen(tmp_path: Path) -> None:
     assert win.spn_sched_top_n.value() == 2
     assert win.hard_tab_checks[2].isChecked()
     assert not win.hard_tab_checks[1].isChecked()
+    assert not win.chk_hard_target_mode.isChecked()
+    assert win.cmb_hard_target_tab.currentData() == 3
+    assert win.cmb_hard_pick_idx.currentData() == 1
     assert not win.task_checks["normal_sweep"].isChecked()
+    assert not win.task_checks["normal_material"].isChecked()
     assert not win.task_checks["momotalk"].isChecked()
     assert not win.task_checks["story"].isChecked()
+    assert "0.3.0" in win.windowTitle()
+    assert win.cmb_mat_preset_tab.currentData() == 1
+    assert win.cmb_mat_pick_idx.currentData() == 1
     assert win.task_checks["free_pack"].isChecked()
     assert win.normal_tab_checks[1].isChecked()
     assert win.spn_timeout.value() == 60.0
@@ -112,12 +173,19 @@ def test_gui_main_window_offscreen(tmp_path: Path) -> None:
     win.cmb_bounty_stage.setCurrentIndex(4)  # stage 5
     win.spn_sched_top_n.setValue(4)
     win.hard_tab_checks[3].setChecked(True)
+    win.chk_hard_target_mode.setChecked(True)
+    win.cmb_hard_target_tab.setCurrentIndex(4)  # preset tab 5
+    win.cmb_hard_pick_idx.setCurrentIndex(3)    # all available hard rows (0)
     win.normal_tab_checks[4].setChecked(True)
     win.chk_normal_max.setChecked(False)
     win.spn_normal_cnt.setValue(7)
     win.spn_momo_max.setValue(15)
     win.chk_story_group.setChecked(False)
     win.spn_story_max.setValue(9)
+    win.cmb_mat_preset_tab.setCurrentIndex(3)  # preset tab 4
+    win.cmb_mat_pick_idx.setCurrentIndex(1)    # pick 2nd stage
+    win.spn_mat_threshold.setValue(0.85)
+    win.spn_mat_batch.setValue(5)
     app.processEvents()
 
     reloaded = AppConfig.load(cfg_file)
@@ -125,14 +193,53 @@ def test_gui_main_window_offscreen(tmp_path: Path) -> None:
     assert reloaded.bounty.stage == 5
     assert reloaded.schedule.priority_top_regions == 4
     assert reloaded.hard_sweep.preset_tabs == [2, 3]
+    assert reloaded.hard_sweep.use_target_mode is True
+    assert reloaded.hard_sweep.target_preset_tab == 5
+    assert reloaded.hard_sweep.pick_stage_index == 0
     assert reloaded.normal_sweep.preset_tabs == [1, 4]
     assert reloaded.normal_sweep.use_max is False
     assert reloaded.normal_sweep.count == 7
+    assert reloaded.normal_material.preset_tab == 4
+    assert reloaded.normal_material.pick_stage_index == 2
+    assert reloaded.normal_material.match_threshold == 0.85
+    assert reloaded.normal_material.batch_sweeps == 5
     assert reloaded.momotalk.max_chats == 15
     assert reloaded.story.include_group is False
     assert reloaded.story.max_episodes == 9
 
     win.close()
+
+
+def test_material_crop_dialog_offscreen(tmp_path: Path) -> None:
+    import numpy as np
+    from src.gui.material_crop_dialog import MaterialCropDialog
+
+    _app = QApplication.instance() or QApplication([])
+    dummy = np.full((1080, 1920, 3), 235, dtype=np.uint8)
+    dlg = MaterialCropDialog(dummy, output_dir=tmp_path)
+    dlg._on_rect_selected(210, 821, 110, 96)
+    dlg.edit_name.setText("测试装备图纸")
+    dlg._save_and_accept()
+    assert dlg.saved_path is not None and dlg.saved_path.is_file()
+    assert dlg.saved_name == "测试装备图纸"
+
+
+def test_material_library_dialog_offscreen(tmp_path: Path) -> None:
+    import numpy as np
+    from src.gui.material_library_dialog import MaterialLibraryDialog
+    from src.material_library import MaterialLibrary
+
+    _app = QApplication.instance() or QApplication([])
+    lib = MaterialLibrary(library_dir=tmp_path / "lib")
+    dummy_card = np.full((148, 162, 3), 200, dtype=np.uint8)
+    lib.save_item_with_image("T10_测试手表设计图", "测试手表设计图", "equipment", 10, dummy_card)
+    lib.save_item_with_image("爱露的神名文字", "爱露的神名文字", "eleph", 0, dummy_card)
+
+    dlg = MaterialLibraryDialog(library=lib, default_category="equipment")
+    assert dlg.list_widget.count() == 1
+    dlg.cmb_cat.setCurrentIndex(dlg.cmb_cat.findData("eleph"))
+    assert dlg.list_widget.count() == 1
+    dlg.close()
 
 
 def test_plan_task_queue_state_aware() -> None:
